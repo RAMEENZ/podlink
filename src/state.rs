@@ -1,0 +1,219 @@
+//! State shared between the daemon, the tray, the window and the CLI
+//! (sent as JSON over the local socket), plus the saved configuration.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::platform::Device;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode {
+    /// A2DP: best quality, no microphone.
+    #[default]
+    Music,
+    /// HFP: microphone on, lower quality.
+    Call,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub mac: Option<String>,
+    pub name: Option<String>,
+    pub audio_mode: AudioMode,
+    /// Pause media when a pod leaves the ear.
+    pub auto_pause: bool,
+    /// Resume it when the pod is back.
+    pub auto_resume: bool,
+    /// Lower the volume while you speak (conversational awareness).
+    pub duck_on_speech: bool,
+    pub low_battery: u8,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mac: None,
+            name: None,
+            audio_mode: AudioMode::Music,
+            auto_pause: true,
+            auto_resume: true,
+            duck_on_speech: true,
+            low_battery: 20,
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    crate::platform::config_dir().join("config.json")
+}
+
+impl Config {
+    pub fn load() -> Self {
+        std::fs::read(config_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let path = config_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, serde_json::to_vec_pretty(self).unwrap_or_default());
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+pub struct Level {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Battery {
+    pub left: Option<Level>,
+    pub right: Option<Level>,
+    pub case: Option<Level>,
+    /// Single-battery devices (AirPods Max), or the system's own figure.
+    pub single: Option<Level>,
+}
+
+impl Battery {
+    pub fn summary(&self) -> String {
+        let fmt = |label: &str, l: &Option<Level>| {
+            l.map(|l| format!("{label} {}%{}", l.percent, if l.charging { " ⚡" } else { "" }))
+        };
+        [
+            fmt("G", &self.left),
+            fmt("D", &self.right),
+            fmt("Boîtier", &self.case),
+            fmt("Batterie", &self.single),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+
+    pub fn lowest_pod(&self) -> Option<u8> {
+        [self.left, self.right, self.single]
+            .into_iter()
+            .flatten()
+            .filter(|l| !l.charging)
+            .map(|l| l.percent)
+            .min()
+    }
+}
+
+/// What this platform can do, so the window and tray only offer what works.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Caps {
+    /// Connect / disconnect / pair from PodLink (else: the system's Bluetooth settings).
+    pub connect: bool,
+    /// Apple's accessory protocol: noise control, ear detection, AirPods settings.
+    pub aap: bool,
+    /// Switch between music (A2DP) and call (HFP) audio.
+    pub audio_mode: bool,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        crate::platform::CAPS
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Status {
+    pub config: Config,
+    pub caps: Caps,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub connected: bool,
+    /// The AAP channel (advanced features) is up.
+    pub aap: bool,
+    pub busy: Option<String>,
+    pub error: Option<String>,
+    pub battery: Battery,
+    /// Raw AAP control values by id (listening mode, conversational awareness…).
+    pub controls: BTreeMap<u8, u8>,
+    /// Ear status of both pods: 0 in ear, 1 out, 2 in the case.
+    pub ear: Option<(u8, u8)>,
+    pub speaking: bool,
+    pub autostart: bool,
+    pub scanning: bool,
+    pub found: Vec<Device>,
+}
+
+impl Status {
+    pub fn display_name(&self) -> String {
+        self.name
+            .clone()
+            .or_else(|| self.config.name.clone())
+            .unwrap_or_else(|| "AirPods".into())
+    }
+
+    pub fn listening_mode(&self) -> Option<u8> {
+        self.controls.get(&crate::aap::ctl::LISTENING_MODE).copied()
+    }
+
+    /// How many pods are in an ear, when the AirPods report it.
+    pub fn pods_in_ear(&self) -> Option<usize> {
+        self.ear
+            .map(|(a, b)| (a == crate::aap::IN_EAR) as usize + (b == crate::aap::IN_EAR) as usize)
+    }
+}
+
+pub const MODES: [(u8, &str, &str); 4] = [
+    (1, "off", "Désactivé"),
+    (2, "anc", "Réduction de bruit"),
+    (3, "transparency", "Transparence"),
+    (4, "adaptive", "Adaptatif"),
+];
+
+pub fn mode_label(v: u8) -> &'static str {
+    MODES.iter().find(|m| m.0 == v).map(|m| m.2).unwrap_or("?")
+}
+
+/// Path of this binary. After an upgrade replaced it, Linux reports the old
+/// inode as "… (deleted)": point at the new file instead.
+pub fn self_exe() -> PathBuf {
+    let p = std::env::current_exe().unwrap_or_else(|_| "podlink".into());
+    match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => p,
+    }
+}
+
+/// `podlink <args>` with no terminal attached, so it survives the caller.
+pub fn podlink_command(args: &[&str]) -> Command {
+    let mut c = Command::new(self_exe());
+    c.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::platform::detach(&mut c);
+    c
+}
+
+pub fn spawn_daemon() {
+    let _ = podlink_command(&["daemon"]).spawn();
+}
+
+/// Start the daemon from another copy of the binary (right after installing it).
+pub fn spawn_daemon_from(bin: &std::path::Path) {
+    let mut c = Command::new(bin);
+    c.arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::platform::detach(&mut c);
+    let _ = c.spawn();
+}

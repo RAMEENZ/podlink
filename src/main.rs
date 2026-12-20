@@ -1,0 +1,146 @@
+//! PodLink: AirPods on Linux and Windows, with the features an iPhone gets.
+
+// A GUI program on Windows: no console window flashes when the service starts.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod aap;
+mod art;
+mod daemon;
+mod ipc;
+mod platform;
+mod state;
+mod ui;
+
+use std::time::Duration;
+
+use state::{MODES, Status};
+
+const USAGE: &str = "PodLink : AirPods sous Linux et Windows
+
+  podlink                 service en arrière-plan (icône dans la barre des tâches)
+  podlink ui              ouvre la fenêtre de réglages (--demo : sans AirPods)
+  podlink status          état, batterie, mode
+  podlink connect | disconnect | toggle
+  podlink mode off|anc|transparency|adaptive
+  podlink install         installe pour l'utilisateur, menu et démarrage automatique
+  podlink uninstall       retire le menu et le démarrage automatique";
+
+/// Talk to the running daemon, starting it if needed.
+fn daemon_status() -> Result<Status, String> {
+    if let Some(st) = ipc::status() {
+        return Ok(st);
+    }
+    state::spawn_daemon();
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(st) = ipc::status() {
+            return Ok(st);
+        }
+    }
+    Err("Le service PodLink ne répond pas.".into())
+}
+
+fn print_status(st: &Status) {
+    if st.config.mac.is_none() {
+        println!("Aucun AirPods configuré : lance « podlink ui » pour les appairer.");
+        return;
+    }
+    println!(
+        "{} : {}",
+        st.display_name(),
+        if st.connected { "connectés" } else { "déconnectés" }
+    );
+    if let Some(m) = &st.model {
+        println!("Modèle : {m}");
+    }
+    let b = st.battery.summary();
+    if !b.is_empty() {
+        println!("Batterie : {b}");
+    }
+    if let Some(m) = st.listening_mode() {
+        println!("Bruit : {}", state::mode_label(m));
+    }
+    if let Some(n) = st.pods_in_ear() {
+        println!("Dans les oreilles : {n}/2");
+    }
+    if let Some(e) = &st.error {
+        println!("Dernière erreur : {e}");
+    }
+}
+
+fn client(cmd: &str, arg: &str) -> Result<(), String> {
+    let st = daemon_status()?;
+    if cmd == "status" {
+        print_status(&st);
+        return Ok(());
+    }
+    if st.config.mac.is_none() {
+        return Err("Aucun AirPods configuré : lance « podlink ui » pour les appairer.".into());
+    }
+    if cmd == "noise" && !st.caps.aap {
+        return Err(
+            "Le contrôle du bruit n'est disponible que sous Linux (Windows ne donne pas accès au canal des AirPods)."
+                .into(),
+        );
+    }
+    if cmd == "noise" && !st.aap {
+        return Err("Les AirPods ne sont pas connectés (ou leur canal de réglages n'est pas encore ouvert).".into());
+    }
+    ipc::command(cmd, arg).map_err(|e| e.to_string())
+}
+
+fn install() -> Result<(), String> {
+    let bin = platform::install()?;
+    // Swap a running daemon for the new version.
+    if ipc::status().is_some() {
+        let _ = ipc::command("quit", "");
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(100));
+            if ipc::status().is_none() {
+                break;
+            }
+        }
+        state::spawn_daemon_from(&bin);
+        println!("Service redémarré avec la nouvelle version.");
+    } else {
+        state::spawn_daemon_from(&bin);
+    }
+    println!(
+        "Installé : {}\nMenu : PodLink · Démarrage automatique : activé",
+        bin.display()
+    );
+    Ok(())
+}
+
+fn main() {
+    platform::reset_signals();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("daemon");
+    let arg = args.get(1).map(String::as_str).unwrap_or("");
+    if !matches!(cmd, "daemon" | "ui") {
+        platform::attach_console();
+    }
+    let result = match cmd {
+        "daemon" => daemon::run(),
+        "ui" => ui::run(arg == "--demo"),
+        "install" => install(),
+        "uninstall" => {
+            let _ = ipc::command("quit", "");
+            platform::uninstall().map(|()| println!("Menu et démarrage automatique retirés."))
+        }
+        "status" | "connect" | "disconnect" | "toggle" => client(cmd, ""),
+        "mode" if MODES.iter().any(|m| m.1 == arg) => client("noise", arg),
+        "version" | "--version" | "-V" => {
+            println!("podlink {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => {
+            println!("{USAGE}");
+            std::process::exit(if matches!(cmd, "help" | "-h" | "--help") { 0 } else { 2 });
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("podlink: {e}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            arch: x86_64
+          - target: aarch64-unknown-linux-gnu
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      # Link against glibc 2.28 so the binary runs on older distributions too.
+      - run: pip install ziglang && cargo install cargo-zigbuild --locked
+      - run: cargo zigbuild --release --target ${{ matrix.target }}.2.28
+      - run: |
+          mkdir dist
+          cp target/${{ matrix.target }}/release/podlink README.md dist/
+          tar -czf podlink-linux-${{ matrix.arch }}.tar.gz -C dist .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: podlink-linux-${{ matrix.arch }}.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: Compress-Archive -Path target/release/podlink.exe, README.md -DestinationPath podlink-windows-x86_64.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: podlink-windows-x86_64.zip
