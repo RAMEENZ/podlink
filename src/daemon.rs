@@ -449,6 +449,20 @@ fn restore_volume(sh: &Arc<Shared>) {
     }
 }
 
+/// Close the AAP channel (its thread then clears the AirPods state) and allow
+/// a new one to open right away.
+fn close_aap(sh: &Arc<Shared>) {
+    if let Some(s) = sh.sock.lock().unwrap().take() {
+        s.shutdown();
+    }
+    sh.host.lock().unwrap().last_aap_try = None;
+    sh.update(|s| {
+        s.aap = false;
+        s.controls.clear();
+        s.ear = None;
+    });
+}
+
 // ------------------------------------------------------------------ control loop
 
 /// Run a slow Bluetooth call off the control loop, showing it as busy meanwhile.
@@ -569,16 +583,28 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
         }
         "scan" => {
             let on = c.arg != "off";
-            let r = if on { bt.start_discovery() } else { bt.stop_discovery() };
-            sh.host.lock().unwrap().scan_since = on.then(Instant::now);
+            let scanning = sh.st.lock().unwrap().scanning;
+            let r = match (on, scanning) {
+                (true, _) => bt.start_discovery(),
+                (false, true) => bt.stop_discovery(),
+                (false, false) => Ok(()), // nothing to stop
+            };
             match r {
-                Ok(()) => sh.update(|s| {
-                    s.scanning = on;
-                    if !on {
-                        s.found.clear();
-                    }
-                }),
-                Err(e) => sh.fail("Recherche impossible", e),
+                Ok(()) => {
+                    // Only a real discovery needs a time limit (none runs on Windows).
+                    sh.host.lock().unwrap().scan_since = (on && caps.connect).then(Instant::now);
+                    sh.update(|s| {
+                        s.scanning = on;
+                        if !on {
+                            s.found.clear();
+                        }
+                    });
+                }
+                Err(e) => {
+                    sh.host.lock().unwrap().scan_since = None;
+                    sh.update(|s| s.scanning = false);
+                    sh.fail("Recherche impossible", e);
+                }
             }
         }
         "pair" => {
@@ -594,10 +620,14 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
                 "Appairage impossible",
                 move |bt| {
                     let dev = bt.pair_and_connect(&target)?;
+                    // The previous AirPods may still be connected: stop talking to them.
+                    close_aap(&sh2);
                     sh2.update(|s| {
+                        s.config.forgotten.retain(|m| !m.eq_ignore_ascii_case(&dev.mac));
                         s.config.mac = Some(dev.mac.clone());
                         s.config.name = Some(dev.name.clone());
                         s.config.save();
+                        s.battery = Default::default();
                         s.found.clear();
                         s.name = None;
                         s.model = None;
@@ -614,13 +644,15 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
         }
         "forget" => {
             if !mac.is_empty() {
-                if let Some(s) = sh.sock.lock().unwrap().take() {
-                    s.shutdown();
-                }
+                close_aap(sh);
                 if let Err(e) = bt.remove(&mac) {
                     sh.fail("Suppression impossible", e);
                 }
                 sh.update(|s| {
+                    // Never adopt them again on their own (Windows keeps them paired).
+                    if !s.config.forgotten.iter().any(|m| m.eq_ignore_ascii_case(&mac)) {
+                        s.config.forgotten.push(mac.clone());
+                    }
                     s.config.mac = None;
                     s.config.name = None;
                     s.config.save();
@@ -747,6 +779,20 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
     *first = false;
 }
 
+fn single_instance() -> Option<std::fs::File> {
+    let dir = platform::runtime_dir();
+    let file = std::fs::File::create(dir.join("daemon.lock")).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Paired AirPods to manage on first run, except ones the user forgot.
+fn adoptable(devices: Vec<platform::Device>, forgotten: &[String]) -> Option<platform::Device> {
+    devices
+        .into_iter()
+        .find(|d| d.paired && d.apple && !forgotten.iter().any(|m| m.eq_ignore_ascii_case(&d.mac)))
+}
+
 pub fn run() -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     let quit_tx = tx.clone();
@@ -754,23 +800,21 @@ pub fn run() -> Result<(), String> {
     platform::on_terminate(move || {
         let _ = quit_tx.send(Cmd::new("quit", ""));
     });
-    if crate::ipc::status().is_some() {
-        return Err("PodLink tourne déjà.".into());
-    }
+    // Held until the process exits: a second daemon started meanwhile (login
+    // autostart racing the window) stops here instead of stealing the socket.
+    let _lock = single_instance().ok_or("PodLink tourne déjà.")?;
     let bt = Bt::new()?;
     let mut status = Status {
         config: Config::load(),
         autostart: platform::autostart_enabled(),
         ..Default::default()
     };
+    // Without pactl there is no output to choose and no volume to lower.
+    status.caps.audio_mode = platform::CAPS.audio_mode && platform::audio_available();
 
     // First run: adopt AirPods that are already paired.
     if status.config.mac.is_none()
-        && let Some(d) = bt
-            .devices()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|d| d.paired && d.apple)
+        && let Some(d) = adoptable(bt.devices().unwrap_or_default(), &status.config.forgotten)
     {
         status.config.mac = Some(d.mac);
         status.config.name = Some(d.name);
@@ -848,6 +892,27 @@ mod tests {
         assert_eq!(ear_action(1, 2, Some(2)), Resume); // both back
         assert_eq!(ear_action(1, 2, None), Nothing); // we never paused: don't start playback
         assert_eq!(ear_action(0, 1, Some(1)), Resume); // single-pod listening
+    }
+
+    #[test]
+    fn forgotten_airpods_are_not_adopted_again() {
+        let dev = |mac: &str| crate::platform::Device {
+            mac: mac.into(),
+            name: "AirPods".into(),
+            paired: true,
+            apple: true,
+            ..Default::default()
+        };
+        let devices = vec![dev("AA:AA:AA:AA:AA:AA"), dev("BB:BB:BB:BB:BB:BB")];
+        let forgotten = vec!["aa:aa:aa:aa:aa:aa".to_string()];
+        assert_eq!(
+            super::adoptable(devices.clone(), &forgotten).map(|d| d.mac),
+            Some("BB:BB:BB:BB:BB:BB".into())
+        );
+        assert_eq!(
+            super::adoptable(devices, &[]).map(|d| d.mac),
+            Some("AA:AA:AA:AA:AA:AA".into())
+        );
     }
 
     fn has(m: &TrayModel, cmd: &str) -> bool {

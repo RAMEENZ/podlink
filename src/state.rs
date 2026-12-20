@@ -32,6 +32,8 @@ pub struct Config {
     /// Lower the volume while you speak (conversational awareness).
     pub duck_on_speech: bool,
     pub low_battery: u8,
+    /// AirPods the user chose to forget: never adopted again on their own.
+    pub forgotten: Vec<String>,
 }
 
 impl Default for Config {
@@ -44,6 +46,7 @@ impl Default for Config {
             auto_resume: true,
             duck_on_speech: true,
             low_battery: 20,
+            forgotten: Vec::new(),
         }
     }
 }
@@ -54,10 +57,26 @@ pub fn config_path() -> PathBuf {
 
 impl Config {
     pub fn load() -> Self {
-        std::fs::read(config_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        Self::load_from(&config_path())
+    }
+
+    /// A damaged file is kept as `config.json.bak` rather than silently overwritten.
+    fn load_from(path: &std::path::Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                let backup = path.with_extension("json.bak");
+                eprintln!(
+                    "podlink: configuration illisible ({e}), copie gardée dans {}",
+                    backup.display()
+                );
+                let _ = std::fs::rename(path, backup);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -216,4 +235,27 @@ pub fn spawn_daemon_from(bin: &std::path::Path) {
         .stderr(Stdio::null());
     crate::platform::detach(&mut c);
     let _ = c.spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn damaged_config_is_backed_up() {
+        let dir = std::env::temp_dir().join(format!("podlink-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"mac": "AA:BB:CC:DD:EE:FF", "low_battery": 300}"#).unwrap();
+        let c = Config::load_from(&path);
+        assert_eq!(c.mac, None);
+        assert!(!path.exists());
+        assert!(dir.join("config.json.bak").exists());
+        // Missing fields keep their defaults.
+        std::fs::write(&path, r#"{"mac": "AA:BB:CC:DD:EE:FF"}"#).unwrap();
+        let c = Config::load_from(&path);
+        assert_eq!(c.mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(c.low_battery, 20);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

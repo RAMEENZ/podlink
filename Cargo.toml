@@ -1,6 +1,6 @@
 [package]
 name = "podlink"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "AirPods sur Linux et Windows : batterie, réduction de bruit, transparence, détection des oreilles"

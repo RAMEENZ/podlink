@@ -192,11 +192,50 @@ impl Bt {
 
     pub fn stop_discovery(&self) -> Res<()> {
         let adapter = self.adapter()?;
-        self.call(&adapter, ADAPTER, "StopDiscovery", &())
+        match self.call(&adapter, ADAPTER, "StopDiscovery", &()) {
+            // Already stopped (by BlueZ or another client): that is what we wanted.
+            Err(e) if e.contains("No discovery started") => Ok(()),
+            r => r,
+        }
     }
 }
 
-// ------------------------------------------------------------------ PipeWire
+// ------------------------------------------------------------------ PipeWire / PulseAudio
+
+/// What `pactl` offers here: JSON output (recent versions), plain text only
+/// (PulseAudio before 16, older PipeWire), or no pactl at all.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pactl {
+    Json,
+    Text,
+    Missing,
+}
+
+fn pactl_mode() -> Pactl {
+    static MODE: std::sync::OnceLock<Pactl> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let json = Command::new("pactl").args(["-f", "json", "info"]).output();
+        let mode = match json {
+            Err(_) => Pactl::Missing,
+            Ok(o) if o.status.success() && serde_json::from_slice::<serde_json::Value>(&o.stdout).is_ok() => {
+                Pactl::Json
+            }
+            Ok(_) if Command::new("pactl").arg("info").output().is_ok_and(|o| o.status.success()) => Pactl::Text,
+            Ok(_) => Pactl::Missing,
+        };
+        if mode == Pactl::Missing {
+            eprintln!(
+                "podlink: pactl introuvable ou sans serveur audio : choix de la sortie et baisse du son désactivés (installe pipewire-pulse ou pulseaudio-utils)"
+            );
+        }
+        mode
+    })
+}
+
+/// Choosing the output and lowering the volume need pactl.
+pub fn audio_available() -> bool {
+    pactl_mode() != Pactl::Missing
+}
 
 fn pactl_json(args: &[&str]) -> Vec<serde_json::Value> {
     Command::new("pactl")
@@ -208,8 +247,21 @@ fn pactl_json(args: &[&str]) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
-fn pactl(args: &[&str]) {
-    let _ = Command::new("pactl").args(args).status();
+fn pactl_text(args: &[&str]) -> String {
+    Command::new("pactl")
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn pactl(args: &[&str]) -> bool {
+    Command::new("pactl")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn mac_of(obj: &serde_json::Value) -> String {
@@ -228,12 +280,43 @@ fn find(kind: &str, mac: &str) -> Option<serde_json::Value> {
         .find(|o| mac_of(o) == mac && !o["name"].as_str().unwrap_or("").ends_with(".monitor"))
 }
 
+/// Name of the card / sink / source of these AirPods in `pactl list short` output.
+/// Bluetooth names embed the address with underscores (bluez_card.AA_BB_…).
+fn short_name(list: &str, mac: &str) -> Option<String> {
+    let mac = mac.to_uppercase().replace(':', "_");
+    list.lines()
+        .filter_map(|l| l.split('\t').nth(1))
+        .find(|n| n.to_uppercase().contains(&mac) && !n.ends_with(".monitor"))
+        .map(String::from)
+}
+
+/// Highest channel volume (%) of `sink` in `pactl list sinks` output.
+fn text_volume(list: &str, sink: &str) -> Option<u32> {
+    let mut lines = list.lines().skip_while(|l| l.trim() != format!("Name: {sink}"));
+    lines.next()?;
+    let line = lines.find(|l| l.trim_start().starts_with("Volume:"))?;
+    line.split_whitespace()
+        .filter_map(|w| w.strip_suffix('%')?.parse::<u32>().ok())
+        .max()
+}
+
+fn name_of(kind: &str, mac: &str) -> Option<String> {
+    match pactl_mode() {
+        Pactl::Json => find(kind, mac).and_then(|o| o["name"].as_str().map(String::from)),
+        Pactl::Text => short_name(&pactl_text(&["list", "short", kind]), mac),
+        Pactl::Missing => None,
+    }
+}
+
 /// Put the AirPods card in the wanted profile and make it the default output (and input for calls).
 pub fn apply_audio(mac: &str, mode: AudioMode) -> bool {
+    if pactl_mode() == Pactl::Missing {
+        return false;
+    }
     let wait = || std::thread::sleep(std::time::Duration::from_millis(500));
     let mut card = None;
     for _ in 0..16 {
-        card = find("cards", mac);
+        card = name_of("cards", mac);
         if card.is_some() {
             break;
         }
@@ -244,30 +327,39 @@ pub fn apply_audio(mac: &str, mode: AudioMode) -> bool {
         AudioMode::Music => "a2dp-sink",
         AudioMode::Call => "headset-head-unit",
     };
-    let available: Vec<String> = card["profiles"]
-        .as_object()
-        .map(|p| {
-            p.iter()
-                .filter(|(n, v)| n.starts_with(prefix) && v["available"].as_bool().unwrap_or(true))
-                .map(|(n, _)| n.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    // Plain "a2dp-sink" lets PipeWire choose the best codec (AAC for AirPods).
-    let profile = available.iter().find(|n| *n == prefix).or(available.first());
-    let card_name = card["name"].as_str().unwrap_or_default();
-    if let Some(profile) = profile
-        && card["active_profile"].as_str() != Some(profile)
-    {
-        pactl(&["set-card-profile", card_name, profile]);
+    if pactl_mode() == Pactl::Json {
+        let info = find("cards", mac).unwrap_or_default();
+        let available: Vec<String> = info["profiles"]
+            .as_object()
+            .map(|p| {
+                p.iter()
+                    .filter(|(n, v)| n.starts_with(prefix) && v["available"].as_bool().unwrap_or(true))
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Plain "a2dp-sink" lets PipeWire choose the best codec (AAC for AirPods).
+        let profile = available.iter().find(|n| *n == prefix).or(available.first());
+        if let Some(profile) = profile
+            && info["active_profile"].as_str() != Some(profile)
+        {
+            pactl(&["set-card-profile", &card, profile]);
+        }
+    } else {
+        // PulseAudio spells profiles with underscores; try the usual names.
+        let names: &[&str] = match mode {
+            AudioMode::Music => &["a2dp-sink", "a2dp_sink"],
+            AudioMode::Call => &["headset-head-unit", "headset_head_unit", "handsfree_head_unit"],
+        };
+        let _ = names.iter().any(|p| pactl(&["set-card-profile", &card, p]));
     }
     for _ in 0..10 {
-        if let Some(sink) = find("sinks", mac) {
-            pactl(&["set-default-sink", sink["name"].as_str().unwrap_or_default()]);
+        if let Some(sink) = name_of("sinks", mac) {
+            pactl(&["set-default-sink", &sink]);
             if mode == AudioMode::Call
-                && let Some(src) = find("sources", mac)
+                && let Some(src) = name_of("sources", mac)
             {
-                pactl(&["set-default-source", src["name"].as_str().unwrap_or_default()]);
+                pactl(&["set-default-source", &src]);
             }
             return true;
         }
@@ -278,13 +370,23 @@ pub fn apply_audio(mac: &str, mode: AudioMode) -> bool {
 
 /// Current volume (%) of the AirPods output, with the sink name.
 pub fn sink_volume(mac: &str) -> Option<(String, u32)> {
-    let sink = find("sinks", mac)?;
-    let percent = sink["volume"]
-        .as_object()?
-        .values()
-        .filter_map(|c| c["value_percent"].as_str()?.trim_end_matches('%').parse::<u32>().ok())
-        .max()?;
-    Some((sink["name"].as_str()?.to_string(), percent))
+    match pactl_mode() {
+        Pactl::Json => {
+            let sink = find("sinks", mac)?;
+            let percent = sink["volume"]
+                .as_object()?
+                .values()
+                .filter_map(|c| c["value_percent"].as_str()?.trim_end_matches('%').parse::<u32>().ok())
+                .max()?;
+            Some((sink["name"].as_str()?.to_string(), percent))
+        }
+        Pactl::Text => {
+            let sink = name_of("sinks", mac)?;
+            let percent = text_volume(&pactl_text(&["list", "sinks"]), &sink)?;
+            Some((sink, percent))
+        }
+        Pactl::Missing => None,
+    }
 }
 
 pub fn set_sink_volume(sink: &str, percent: u32) {
@@ -387,13 +489,14 @@ pub fn config_dir() -> PathBuf {
     xdg_config().join("podlink")
 }
 
-/// Private per-user directory for the daemon's socket.
+/// Private per-user directory for the daemon's socket and lock.
 pub fn runtime_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }
-    // No systemd-logind (some minimal distributions): a private dir under /tmp.
-    let dir = std::env::temp_dir().join(format!("podlink-{}", unsafe { libc::getuid() }));
+    // No systemd-logind (some minimal distributions). Not /tmp: another user
+    // could create the directory first. The config directory is ours.
+    let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
@@ -708,3 +811,26 @@ pub fn reset_signals() {
 
 /// Nothing to do: a terminal-started process already has its console.
 pub fn attach_console() {}
+
+#[cfg(test)]
+mod tests {
+    use super::{short_name, text_volume};
+
+    #[test]
+    fn old_pactl_text_output() {
+        let short = "1\talsa_output.pci-0000.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 44100Hz\tSUSPENDED\n\
+                     7\tbluez_sink.AA_BB_CC_DD_EE_FF.a2dp_sink\tmodule-bluez5-device.c\ts16le 2ch 44100Hz\tRUNNING\n\
+                     8\tbluez_sink.AA_BB_CC_DD_EE_FF.a2dp_sink.monitor\tmodule-bluez5-device.c\ts16le 2ch\tIDLE\n";
+        assert_eq!(
+            short_name(short, "aa:bb:cc:dd:ee:ff").as_deref(),
+            Some("bluez_sink.AA_BB_CC_DD_EE_FF.a2dp_sink")
+        );
+        assert_eq!(short_name(short, "11:22:33:44:55:66"), None);
+        let long = "Sink #1\n\tName: alsa_output.pci-0000.analog-stereo\n\tVolume: front-left: 65536 / 100% / 0,00 dB\n\
+                    Sink #7\n\tState: RUNNING\n\tName: bluez_sink.AA_BB_CC_DD_EE_FF.a2dp_sink\n\tDescription: AirPods\n\
+                    \tVolume: front-left: 26214 /  40% / -23,88 dB,   front-right: 29491 /  45% / -20,81 dB\n";
+        assert_eq!(text_volume(long, "bluez_sink.AA_BB_CC_DD_EE_FF.a2dp_sink"), Some(45));
+        assert_eq!(text_volume(long, "alsa_output.pci-0000.analog-stereo"), Some(100));
+        assert_eq!(text_volume(long, "missing"), None);
+    }
+}

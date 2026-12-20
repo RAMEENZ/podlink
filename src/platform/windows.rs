@@ -284,6 +284,18 @@ pub fn config_dir() -> PathBuf {
     env_dir("APPDATA").join("PodLink")
 }
 
+/// Where the daemon keeps its lock file.
+pub fn runtime_dir() -> PathBuf {
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Volume and output are Windows' business.
+pub fn audio_available() -> bool {
+    false
+}
+
 /// Start a child with no console, outliving the caller.
 pub fn detach(c: &mut Command) {
     c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);

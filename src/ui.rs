@@ -1002,14 +1002,25 @@ impl App {
                 if let Some(v) = setting(ui, "Reprise en le remettant", "", c.auto_resume) {
                     self.send("set", format!("auto_resume={v}"));
                 }
-                sep(ui);
-                if let Some(v) = setting(
-                    ui,
-                    "Baisser le son quand je parle",
-                    "Avec la détection de conversation",
-                    c.duck_on_speech,
-                ) {
-                    self.send("set", format!("duck_on_speech={v}"));
+                if st.caps.audio_mode {
+                    sep(ui);
+                    if let Some(v) = setting(
+                        ui,
+                        "Baisser le son quand je parle",
+                        "Avec la détection de conversation",
+                        c.duck_on_speech,
+                    ) {
+                        self.send("set", format!("duck_on_speech={v}"));
+                    }
+                } else {
+                    sep(ui);
+                    ui.label(
+                        RichText::new(
+                            "Installe pactl (pipewire-pulse ou pulseaudio-utils) pour choisir la sortie audio et baisser le son quand tu parles.",
+                        )
+                        .size(11.5)
+                        .color(DIM),
+                    );
                 }
             }
             if st.caps.audio_mode {
@@ -1113,14 +1124,19 @@ impl App {
                 (false, _) => "Appareils appairés à Windows".into(),
             });
             ui.label(RichText::new(text).color(DIM));
-            if st.caps.connect {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !st.caps.connect {
+                    // Windows: re-read the devices paired in the system settings.
+                    if ui.button("Actualiser").clicked() {
+                        self.send("scan", "on");
+                    }
+                } else {
                     let label = if st.scanning { "Arrêter" } else { "Rechercher" };
                     if ui.button(label).clicked() {
                         self.send("scan", if st.scanning { "off" } else { "on" });
                     }
-                });
-            }
+                }
+            });
         });
         for d in &st.found {
             card(ui, |ui| {
@@ -1163,7 +1179,9 @@ impl App {
             ui.add_space(8.0);
             if ui.link("← Retour").clicked() {
                 self.pairing = false;
-                self.send("scan", "off");
+                if st.scanning {
+                    self.send("scan", "off");
+                }
             }
         }
     }
