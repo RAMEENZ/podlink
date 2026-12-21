@@ -1,0 +1,57 @@
+;
+; podlink_aap.inf: PodLink, L2CAP bridge to the AirPods accessory channel (AAP).
+; Binds to the node Windows creates for the AAP service of paired AirPods.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Bluetooth
+ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider    = %ManufacturerName%
+CatalogFile = podlink_aap.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+podlink_aap.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NT$ARCH$.10.0...16299
+
+[Standard.NT$ARCH$.10.0...16299]
+; Every AirPods model exposes this service: the compatible id covers them all.
+%DeviceDesc% = PodLink_Device, BTHENUM\{74ec2172-0bad-4d01-8f77-997b2be0722a}
+
+[PodLink_Device.NT]
+CopyFiles = File_Copy
+
+[File_Copy]
+podlink_aap.sys
+
+[PodLink_Device.NT.Services]
+AddService = podlink_aap, %SPSVCINST_ASSOCSERVICE%, PodLink_Service_Inst
+
+[PodLink_Service_Inst]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\podlink_aap.sys
+
+[PodLink_Device.NT.Wdf]
+KmdfService = podlink_aap, PodLink_wdfsect
+
+[PodLink_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName = "PodLink"
+DiskName = "PodLink"
+DeviceDesc = "PodLink AAP"

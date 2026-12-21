@@ -790,7 +790,7 @@ impl App {
             card(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "Sous Windows, le contrôle du bruit, la détection des oreilles et les réglages des AirPods ne sont pas accessibles : Windows ne donne pas accès à leur canal de réglages.",
+                        "Sous Windows, le contrôle du bruit, la détection des oreilles et les réglages des AirPods ne sont pas disponibles : Windows réserve ce canal Bluetooth aux pilotes signés par Microsoft.",
                     )
                     .size(12.0)
                     .color(DIM),

@@ -173,28 +173,195 @@ pub fn model_name(model_number: &str) -> Option<&'static str> {
     })
 }
 
+// ------------------------------------------------------------------ BLE advertisement
+
+/// Battery (percent, charging) of the left bud, right bud and case.
+pub type AdvBattery = [Option<(u8, bool)>; 3];
+
+/// Reads the "proximity pairing" message AirPods broadcast, from Apple's
+/// manufacturer data (company id already removed): model id and battery in
+/// 10 % steps. Works without any channel, so without a driver on Windows.
+#[cfg_attr(not(windows), allow(dead_code))] // Linux gets the battery over AAP
+pub fn proximity_battery(d: &[u8]) -> Option<(u16, AdvBattery)> {
+    if d.len() < 8 || d[0] != 0x07 {
+        return None;
+    }
+    let model = u16::from_le_bytes([d[3], d[4]]);
+    // Bit 0x20 says which bud sends: the nibbles are swapped when it is clear.
+    let flipped = d[5] & 0x20 == 0;
+    let (hi, lo) = (d[6] >> 4, d[6] & 0x0f);
+    let (left, right) = if flipped { (hi, lo) } else { (lo, hi) };
+    let charging = d[7] >> 4;
+    let (cl, cr) = if flipped { (0b10, 0b01) } else { (0b01, 0b10) };
+    let level = |n: u8, c: bool| (n <= 10).then_some((n * 10, c));
+    Some((
+        model,
+        [
+            level(left, charging & cl != 0),
+            level(right, charging & cr != 0),
+            level(d[7] & 0x0f, charging & 0b100 != 0),
+        ],
+    ))
+}
+
 // ------------------------------------------------------------------ L2CAP socket
 
 #[cfg(target_os = "linux")]
 pub use l2cap::Socket;
 
-/// Windows offers applications no L2CAP channels: the daemon never opens one there.
-#[cfg(not(target_os = "linux"))]
-pub struct Socket;
+#[cfg(windows)]
+pub use win::Socket;
 
-#[cfg(not(target_os = "linux"))]
-#[allow(dead_code)]
-impl Socket {
-    pub fn connect(_mac: &str) -> std::io::Result<Self> {
-        Err(std::io::ErrorKind::Unsupported.into())
+/// Windows offers applications no L2CAP sockets: the PodLink driver
+/// (driver/src/lib.rs) opens the channel when its device is opened, and each
+/// read or write carries one packet. Unused until the driver is signed.
+#[cfg(windows)]
+mod win {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
+        CR_BUFFER_SMALL, CR_SUCCESS,
+    };
+    use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, ReadFile, WriteFile};
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Threading::CreateEventW;
+    use windows::core::GUID;
+
+    /// GUID_DEVINTERFACE_PODLINK in driver/src/lib.rs.
+    const INTERFACE: GUID = GUID::from_u128(0xc21b7466_ddc8_4f27_8083_bedb14d0c928);
+
+    /// Device paths of the driver: one per paired AirPods it is loaded for.
+    fn interfaces() -> Vec<String> {
+        loop {
+            let mut len = 0;
+            let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+            // SAFETY: plain configuration manager calls on buffers we own.
+            unsafe {
+                if CM_Get_Device_Interface_List_SizeW(&mut len, &INTERFACE, None, flags) != CR_SUCCESS {
+                    return Vec::new();
+                }
+                let mut buf = vec![0u16; len as usize];
+                match CM_Get_Device_Interface_ListW(&INTERFACE, None, &mut buf, flags) {
+                    CR_SUCCESS => return paths(&buf),
+                    CR_BUFFER_SMALL => continue, // an interface appeared meanwhile
+                    _ => return Vec::new(),
+                }
+            }
+        }
     }
-    pub fn send(&self, _data: &[u8]) -> std::io::Result<()> {
-        Err(std::io::ErrorKind::Unsupported.into())
+
+    /// A NUL-separated, double-NUL-terminated list.
+    fn paths(buf: &[u16]) -> Vec<String> {
+        String::from_utf16_lossy(buf)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
     }
-    pub fn recv(&self, _buf: &mut [u8]) -> std::io::Result<usize> {
-        Ok(0)
+
+    /// Bluetooth node paths end with `&<address>_c00000000#{interface}`.
+    fn path_for(paths: Vec<String>, mac: &str) -> Option<String> {
+        let id = format!("&{}_", mac.replace(':', "").to_lowercase());
+        paths.into_iter().find(|p| p.to_lowercase().contains(&id))
     }
-    pub fn shutdown(&self) {}
+
+    pub struct Socket {
+        file: File,
+        closed: AtomicBool,
+    }
+
+    impl Socket {
+        /// Opens the AAP channel to an already-connected AirPods. `NotFound`
+        /// means the driver is not installed or not loaded.
+        pub fn connect(mac: &str) -> io::Result<Self> {
+            let path = path_for(interfaces(), mac)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pilote PodLink absent ou non chargé"))?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED.0)
+                .open(path)?;
+            Ok(Self {
+                file,
+                closed: AtomicBool::new(false),
+            })
+        }
+
+        fn handle(&self) -> HANDLE {
+            HANDLE(self.file.as_raw_handle())
+        }
+
+        /// Runs one overlapped read or write and waits for it.
+        fn io(&self, op: impl FnOnce(HANDLE, *mut OVERLAPPED) -> windows::core::Result<()>) -> io::Result<usize> {
+            let h = self.handle();
+            // SAFETY: the event and the OVERLAPPED outlive the operation, since we wait for its end.
+            unsafe {
+                let event = OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0);
+                let mut ov = OVERLAPPED {
+                    hEvent: HANDLE(event.as_raw_handle()),
+                    ..Default::default()
+                };
+                if let Err(e) = op(h, &mut ov)
+                    && e.code() != ERROR_IO_PENDING.to_hresult()
+                {
+                    return Err(e.into());
+                }
+                // shutdown() may have run just before the read started.
+                if self.closed.load(Ordering::SeqCst) {
+                    let _ = CancelIoEx(h, Some(&ov));
+                }
+                let mut n = 0;
+                GetOverlappedResult(h, &ov, &mut n, true)?;
+                Ok(n as usize)
+            }
+        }
+
+        pub fn send(&self, data: &[u8]) -> io::Result<()> {
+            // SAFETY: `data` stays borrowed until `io` has waited for the write.
+            self.io(|h, ov| unsafe { WriteFile(h, Some(data), None, Some(ov)) })
+                .map(|_| ())
+        }
+
+        /// Blocks until a packet arrives. Returns 0 when the channel is closed.
+        pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.closed.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
+            // SAFETY: `buf` stays borrowed until `io` has waited for the read.
+            match self.io(|h, ov| unsafe { ReadFile(h, Some(buf), None, Some(ov)) }) {
+                Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED.0 as i32) => Ok(0),
+                r => r,
+            }
+        }
+
+        /// Wakes up a blocked `recv`; dropping the socket closes the channel.
+        pub fn shutdown(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+            // SAFETY: valid handle; cancels this process's pending reads on it.
+            let _ = unsafe { CancelIoEx(self.handle(), None) };
+        }
+    }
+
+    #[test]
+    fn finds_the_path_of_these_airpods() {
+        let buf: Vec<u16> = "\\\\?\\BTHENUM#{74ec2172-0bad-4d01-8f77-997b2be0722a}_VID&0001004c_PID&2027#8&3a358462&0&ECE9D28E2D65_C00000000#{c21b7466-ddc8-4f27-8083-bedb14d0c928}\0\\\\?\\BTHENUM#x#8&1&0&112233445566_C00000000#{c}\0\0"
+            .encode_utf16()
+            .collect();
+        let found = paths(&buf);
+        assert_eq!(found.len(), 2);
+        assert!(
+            path_for(found.clone(), "EC:E9:D2:8E:2D:65")
+                .unwrap()
+                .contains("ECE9D28E2D65")
+        );
+        assert!(path_for(found, "AA:BB:CC:DD:EE:FF").is_none());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -288,6 +455,22 @@ mod l2cap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proximity_battery_reads_both_orders() {
+        // AirPods Pro 3 (0x2027), right bud sending: left 50, right 70, case 80 charging.
+        let mut d = [0x07, 0x19, 0x01, 0x27, 0x20, 0x2b, 0x75, 0x48, 0x00];
+        let (model, b) = proximity_battery(&d).unwrap();
+        assert_eq!(model, 0x2027);
+        assert_eq!(b, [Some((50, false)), Some((70, false)), Some((80, true))]);
+        // Other bud sending: nibbles swapped; 0xf = unknown; left charging.
+        d[5] = 0x0b;
+        d[6] = 0x5f;
+        d[7] = 0x2a;
+        let (_, b) = proximity_battery(&d).unwrap();
+        assert_eq!(b, [Some((50, true)), None, Some((100, false))]);
+        assert!(proximity_battery(&[0x10, 0x05, 0, 0, 0, 0, 0, 0]).is_none());
+    }
 
     #[test]
     fn battery() {

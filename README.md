@@ -1,75 +1,116 @@
 # PodLink
 
-**Tes AirPods sous Linux et Windows**, avec ce qu'un iPhone sait faire : batterie de chaque écouteur et du boîtier, réduction de bruit, transparence, mode adaptatif, détection des oreilles, réglages des AirPods. Un seul binaire Rust, sans dépendance à installer.
+**Tes AirPods sur Linux et Windows, comme sur un iPhone.** Batterie de chaque écouteur et du boîtier, réduction de bruit, transparence, mode adaptatif, pause quand tu retires un écouteur. Un seul fichier, gratuit, sans compte ni publicité, installé en un double-clic.
 
 <p align="center"><img src="docs/fenetre.png" width="360" alt="La fenêtre de PodLink"></p>
 
-## Fonctions
+## Installer en une minute
+
+1. Télécharge le fichier de ton système :
+   - **Windows 10 ou 11** : [podlink-windows-x86_64.zip](../../releases/latest/download/podlink-windows-x86_64.zip)
+   - **Linux PC** : [podlink-linux-x86_64.tar.gz](../../releases/latest/download/podlink-linux-x86_64.tar.gz)
+   - **Linux ARM** (Raspberry Pi 4/5, ordinateurs ARM) : [podlink-linux-arm64.tar.gz](../../releases/latest/download/podlink-linux-arm64.tar.gz)
+2. Décompresse-le.
+3. **Double-clique sur `podlink`** (`podlink.exe` sous Windows).
+
+C'est tout. PodLink s'installe dans ton dossier personnel, sans droits administrateur. Il ajoute son icône au menu et au bureau, se lance à l'ouverture de session et ouvre sa fenêtre pour trouver tes AirPods. Pour mettre à jour, double-clique de la même façon sur une version plus récente.
+
+> **Windows affiche « Windows a protégé votre ordinateur » ?** C'est normal pour un programme gratuit qui n'a pas acheté de certificat de signature. Clique sur « Informations complémentaires », puis « Exécuter quand même ». Le code est ici, tu peux le lire ou le compiler toi-même.
+
+<details>
+<summary>En une commande, depuis un terminal</summary>
+
+Linux :
+
+    cd "$(mktemp -d)" && curl -fsSL https://github.com/RAMEENZ/podlink/releases/latest/download/podlink-linux-$(uname -m | sed 's/aarch64/arm64/').tar.gz | tar xz && ./podlink install
+
+Windows (PowerShell) :
+
+    $d="$env:TEMP\podlink"; iwr https://github.com/RAMEENZ/podlink/releases/latest/download/podlink-windows-x86_64.zip -OutFile "$d.zip"; Expand-Archive "$d.zip" $d -Force; & "$d\podlink.exe"
+
+</details>
+
+**Pour tout retirer :** `podlink uninstall` (menu, icône du bureau, démarrage automatique).
+
+## Ce que PodLink fait
 
 | | Linux | Windows |
 |---|:---:|:---:|
-| Icône discrète dans la barre des tâches, notifications | ✓ | ✓ |
-| Connexion, déconnexion, appairage depuis PodLink | ✓ | paramètres Bluetooth de Windows |
-| Batterie gauche, droite et boîtier, au pourcent près, charge | ✓ | batterie globale |
-| Alerte de batterie faible | ✓ | ✓ |
-| Réduction de bruit, transparence, adaptatif (avec intensité) | ✓ | — |
-| Détection des oreilles : pause en retirant un écouteur, reprise en le remettant | ✓ | — |
-| Détection de conversation : le son baisse quand tu parles | ✓ | — |
-| Réglages des AirPods : volume personnalisé, glissement sur la tige, pause si tu t'endors, volume des sons… | ✓ | — |
-| Audio : musique (A2DP, AAC) ou appel (micro), sortie par défaut | ✓ | géré par Windows |
-| Démarrage avec la session | ✓ | ✓ |
+| Connexion et déconnexion en un clic, appairage guidé | ✓ | ✓ |
+| Batterie gauche, droite et boîtier, avec la charge | ✓ au pourcent près | ✓ par paliers de 10 % |
+| Alerte de batterie faible, notifications | ✓ | ✓ |
+| Icône discrète près de l'horloge, démarrage avec la session | ✓ | ✓ |
+| Réduction de bruit, transparence, adaptatif (avec intensité) | ✓ | — ¹ |
+| Pause en retirant un écouteur, reprise en le remettant | ✓ | — ¹ |
+| Le son baisse quand tu parles (détection de conversation) | ✓ | — ¹ |
+| Réglages des AirPods : volume personnalisé, glissement sur la tige, pause si tu t'endors… | ✓ | — ¹ |
+| Choix musique (meilleur son) ou appel (micro) | ✓ | géré par Windows |
 
-**Pourquoi moins de fonctions sous Windows ?** Les réglages des AirPods passent par un canal Bluetooth L2CAP propre à Apple (AAP). Linux permet à une application de l'ouvrir ; Windows non, il faudrait un pilote noyau. Les AirPods associés à un compte iCloud chiffrent aussi leurs annonces Bluetooth LE : on ne peut pas y lire la batterie de chaque écouteur.
+¹ Windows réserve le canal Bluetooth de ces fonctions aux pilotes signés par Microsoft. PodLink a choisi de ne pas te demander de désactiver Secure Boot ni de passer Windows en « mode Test » : ça fragilise la sécurité du PC et bloque les anti-triche de nombreux jeux en ligne. Ces fonctions arriveront sous Windows le jour où le pilote de PodLink (`driver/`, déjà écrit) sera signé.
 
-Testé sous Linux avec des AirPods Pro 3. La version Windows est compilée et vérifiée automatiquement, mais pas encore essayée sur une vraie machine : tes retours sont les bienvenus. Les autres AirPods (2, 3, 4, Pro, Pro 2, Max) parlent le même protocole : seuls les réglages qu'ils annoncent sont affichés.
+Compatible avec tous les AirPods : AirPods 2, 3 et 4, AirPods Pro, Pro 2 et Pro 3, AirPods Max. PodLink n'affiche que les réglages que tes AirPods annoncent. Testé avec des AirPods Pro 3 sous Linux, et sous Windows 11 pour la connexion et le volume.
 
 <p align="center"><img src="docs/illustrations.png" width="640" alt="Illustrations des écouteurs et du boîtier"></p>
 
-## Installation
+## Pourquoi PodLink plutôt qu'un autre
 
-Télécharge le binaire de ta plateforme dans les [versions](../../releases), puis :
+D'autres projets existent, et certains ont ouvert la voie : PodLink s'appuie sur le travail de rétro-ingénierie de LibrePods. Voici ce qui le distingue (comparaison faite en décembre 2026, d'après la documentation de chaque projet) :
 
-**Linux** (toutes distributions x86_64 ou ARM64, glibc 2.28 ou plus) :
+| | PodLink | [LibrePods](https://github.com/librepods-org/librepods) | [MagicPods](https://www.windowscentral.com/software-apps/magicpods-app-airpods-windows-pcs) | [AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop) |
+|---|---|---|---|---|
+| Systèmes | Linux et Windows, même application | Linux et Android | Windows (et Linux sur Steam) | Windows |
+| Prix | gratuit, code ouvert | gratuit, code ouvert | payant | gratuit, code ouvert |
+| Réduction de bruit sous Windows | non, tant que le pilote n'est pas signé | — | oui, avec un pilote à installer à part | non |
+| Touche à la sécurité de Windows | jamais | — | mode Test, sauf avec un pilote signé par la communauté | non |
 
-    tar xf podlink-linux-x86_64.tar.gz
-    ./podlink install
+Ce que PodLink apporte en plus :
 
-Il faut BlueZ (présent partout) et, pour le choix de la sortie audio et la baisse du son, `pactl` (PipeWire avec `pipewire-pulse`, ou PulseAudio). L'icône utilise le standard StatusNotifierItem : KDE, Xfce, Cinnamon, Budgie, LXQt… Sous GNOME, il faut l'extension « AppIndicator ».
+- **Un seul fichier, rien d'autre à installer.** Il est écrit en Rust, sans bibliothèque à ajouter sur Linux, et tourne sur toutes les distributions (glibc 2.28 ou plus, x86_64 et ARM64).
+- **Il s'efface.** Une icône près de l'horloge, une notification à la connexion, et c'est tout. Il démarre avec ta session et ne s'affiche que quand tu en as besoin.
+- **Il respecte ton PC.** Pas de compte, pas de publicité, pas de télémétrie, rien d'envoyé sur Internet. Sous Windows, il ne demande ni droits administrateur, ni mode Test, ni Secure Boot désactivé.
+- **Une vraie interface,** dans l'esprit de celle d'un iPhone, avec des illustrations de tes écouteurs. Elle est en français.
+- **Pilotable depuis un terminal** (`podlink mode anc`), donc depuis un raccourci clavier.
 
-**Windows 10 ou 11** : lance `podlink.exe install` depuis un terminal, ou double-clique sur `podlink.exe` pour simplement l'essayer.
+## Utilisation
 
-`install` copie le programme dans ton dossier utilisateur (`~/.local/bin` ou `%LOCALAPPDATA%\Programs\PodLink`), ajoute PodLink au menu et au démarrage de la session. `podlink uninstall` retire tout cela.
+La fenêtre suffit : menu « PodLink » ou clic sur l'icône. Clic gauche sur l'icône pour ouvrir ou fermer la fenêtre, clic droit pour le menu. Sous Linux, le clic milieu connecte ou déconnecte.
 
-### Compiler
+Depuis un terminal :
+
+    podlink status                  # état, batterie, mode
+    podlink connect | disconnect | toggle
+    podlink mode off|anc|transparency|adaptive    # pour des raccourcis clavier (Linux)
+    podlink ui --demo               # la fenêtre avec des AirPods fictifs
+
+## Si quelque chose coince
+
+**Linux**
+
+- **Il faut** BlueZ (présent partout) et, pour le choix de la sortie audio et la baisse du son, `pactl` (`pipewire-pulse` ou `pulseaudio-utils`).
+- **Pas d'icône sous GNOME :** installe l'extension « AppIndicator ». KDE, Xfce, Cinnamon, Budgie et LXQt l'affichent sans rien ajouter.
+- **Le double-clic ouvre le fichier au lieu de le lancer :** clic droit, puis « Exécuter ».
+- **La connexion échoue** (`page-timeout`, `le-connection-abort`) : mets `ControllerMode = bredr` dans `/etc/bluetooth/main.conf`, puis lance `sudo systemctl restart bluetooth`.
+- **Des fonctions avancées manquent :** ajoute `DeviceID = bluetooth:004C:0000:0000` dans la section `[General]` du même fichier (le PC se présente alors comme un appareil Apple), puis redémarre bluetooth.
+- **Journaux :** `podlink daemon` dans un terminal ; `PODLINK_DEBUG=1 podlink daemon` affiche aussi chaque échange avec les AirPods.
+
+**Windows**
+
+- **Les AirPods n'apparaissent pas :** appaire-les d'abord dans Paramètres › Bluetooth (bouton du boîtier maintenu, voyant blanc), puis choisis-les dans PodLink.
+- **La batterie ne s'affiche pas tout de suite :** ouvre le boîtier près du PC, les AirPods l'annoncent en quelques secondes.
+
+Hors de portée en dehors d'un appareil Apple : rythme cardiaque, traduction en direct, test auditif, partage audio.
+
+## Pour les développeurs
 
     cargo build --release
 
 Rust 1.89 ou plus récent. Sous Linux, aucune bibliothèque de développement n'est nécessaire.
 
-## Utilisation
-
-    podlink ui                      # fenêtre (aussi : menu « PodLink », clic sur l'icône)
-    podlink status                  # état, batterie, mode
-    podlink connect | disconnect | toggle
-    podlink mode off|anc|transparency|adaptive    # pour des raccourcis clavier
-    podlink ui --demo               # la fenêtre avec des AirPods fictifs
-
-Icône : clic gauche pour ouvrir ou fermer la fenêtre, clic droit pour le menu (modes de bruit). Sous Linux, le clic milieu connecte ou déconnecte.
-
-## Si quelque chose coince (Linux)
-
-- **La connexion échoue** (`page-timeout`, `le-connection-abort`) : mets `ControllerMode = bredr` dans `/etc/bluetooth/main.conf`, puis lance `sudo systemctl restart bluetooth`.
-- **Des fonctions avancées manquent** : ajoute `DeviceID = bluetooth:004C:0000:0000` dans la section `[General]` du même fichier (le PC se présente comme un appareil Apple), puis redémarre bluetooth.
-- **Journaux** : `podlink daemon` dans un terminal ; `PODLINK_DEBUG=1 podlink daemon` affiche aussi chaque paquet échangé avec les AirPods.
-
-Hors de portée hors iOS : mesure du rythme cardiaque, traduction en direct, test auditif, partage audio.
-
-## Fonctionnement
-
-- `src/aap.rs` : le protocole des AirPods (paquets, batterie, oreilles, réglages), d'après le travail de rétro-ingénierie du projet [LibrePods](https://github.com/kavishdevar/librepods).
+- `src/aap.rs` : le protocole des AirPods (paquets, batterie, oreilles, réglages) et leurs annonces Bluetooth, d'après la rétro-ingénierie du projet [LibrePods](https://github.com/librepods-org/librepods).
 - `src/daemon.rs` : le service en arrière-plan, commun aux deux systèmes.
-- `src/platform/` : ce qui dépend du système. Linux : BlueZ, PipeWire, MPRIS et notifications sur D-Bus. Windows : WinRT, contrôles multimédias du système et notifications.
+- `src/platform/` : ce qui dépend du système. Linux : BlueZ, PipeWire, MPRIS et notifications sur D-Bus. Windows : WinRT (appareils et annonces Bluetooth), Core Audio (connexion, volume), contrôles multimédias et notifications.
 - `src/ui.rs` et `src/art.rs` : la fenêtre (egui) et les illustrations, calculées pixel par pixel au démarrage.
+- `driver/` : le pilote Windows (KMDF, en Rust avec windows-drivers-rs) qui ouvrira le canal des AirPods une fois signé par Microsoft. Il se compile à part, avec le [WDK](https://learn.microsoft.com/windows-hardware/drivers/download-the-wdk) 10.0.26100, LLVM et [cargo-wdk](https://github.com/microsoft/windows-drivers-rs) : `cd driver && cargo wdk build --profile release --target-platform desktop`.
 - La fenêtre et la ligne de commande parlent au service par un socket local (socket Unix ou tube nommé).
 
 PodLink n'est ni affilié à Apple ni approuvé par Apple. AirPods est une marque d'Apple Inc.
@@ -78,4 +119,9 @@ PodLink n'est ni affilié à Apple ni approuvé par Apple. AirPods est une marqu
 
 ### English
 
-PodLink brings AirPods features to Linux and Windows in a single Rust binary: per-bud and case battery, noise control (ANC, transparency, adaptive), ear detection with auto pause/resume, conversation awareness, and AirPods settings. Advanced features use Apple's L2CAP accessory protocol, which only Linux lets applications open. On Windows you get the tray icon, notifications, the overall battery level and autostart. Run `podlink install` to set it up, and `podlink ui --demo` to see the window without AirPods. The interface is in French.
+**Your AirPods on Linux and Windows, like on an iPhone.** One free, single-file Rust app, with no account, ads or telemetry. Download the file for your system from the [latest release](../../releases/latest), unzip it, and double-click `podlink`: it installs itself for your user (no admin rights), adds a menu entry and starts with your session.
+
+- **Linux:** per-bud and case battery, noise control (ANC, transparency, adaptive), ear detection with auto pause/resume, conversation awareness and AirPods settings, through Apple's accessory protocol.
+- **Windows:** connection, per-bud and case battery (10 % steps, read from the AirPods' Bluetooth broadcasts), low-battery alerts and notifications. Noise control needs a Microsoft-signed driver: PodLink never asks you to turn off Secure Boot or enable test mode.
+
+The interface is in French. Try it without AirPods with `podlink ui --demo`.

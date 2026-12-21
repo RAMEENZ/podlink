@@ -43,7 +43,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
-      - run: Compress-Archive -Path target/release/podlink.exe, README.md -DestinationPath podlink-windows-x86_64.zip
+      # The driver stays out of the release until Microsoft signs it.
+      - run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/podlink.exe, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath podlink-windows-x86_64.zip
       - uses: softprops/action-gh-release@v2
         with:
           files: podlink-windows-x86_64.zip

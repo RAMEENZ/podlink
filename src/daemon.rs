@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::aap::{self, Component, Event, ctl};
 use crate::platform::{self, Action, Bt, Desktop, Entry, TrayModel, TrayUpdate};
-use crate::state::{AudioMode, Config, Level, MODES, Status, mode_label, podlink_command};
+use crate::state::{AudioMode, Battery, Config, Level, MODES, Status, mode_label, podlink_command};
 
 pub struct Cmd {
     pub cmd: String,
@@ -238,6 +238,12 @@ fn aap_session(sh: Arc<Shared>, mac: String) {
                 sock = Some(Arc::new(s));
                 break;
             }
+            // Windows without the PodLink driver: tell the window, retrying is pointless.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("podlink: canal AAP : {e}");
+                sh.update(|s| s.caps.aap = false);
+                break;
+            }
             Err(e) => {
                 eprintln!("podlink: canal AAP, essai {}: {e}", attempt + 1);
                 thread::sleep(Duration::from_secs(2));
@@ -259,7 +265,10 @@ fn aap_session(sh: Arc<Shared>, mac: String) {
         };
     if ok {
         *sh.sock.lock().unwrap() = Some(sock.clone());
-        sh.update(|s| s.aap = true);
+        sh.update(|s| {
+            s.aap = true;
+            s.caps.aap = true;
+        });
         eprintln!("podlink: canal AAP ouvert");
         let mut buf = [0u8; 2048];
         while let Ok(n) = sock.recv(&mut buf) {
@@ -716,13 +725,13 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
             if s.config.name.is_none() && !d.name.is_empty() {
                 s.config.name = Some(d.name.clone());
             }
-            // The system's own battery figure (via HFP) until AAP gives the real ones.
+            // Until AAP gives the real figures.
             if !s.aap {
-                s.battery.single = d.battery.map(|p| Level {
-                    percent: p,
-                    charging: false,
-                });
-                low = d.battery.map(|p| (p, s.config.low_battery, s.battery.summary()));
+                s.battery = fallback_battery(d.battery, platform::ble_battery().filter(|_| now));
+                low = s
+                    .battery
+                    .lowest_pod()
+                    .map(|p| (p, s.config.low_battery, s.battery.summary()));
             }
         }
         if !now {
@@ -777,6 +786,24 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
         restore_volume(sh);
     }
     *first = false;
+}
+
+/// Battery without the AAP channel: each bud and the case from a recent BLE
+/// broadcast (Windows), else the system's single figure (HFP). Nothing stale.
+fn fallback_battery(system: Option<u8>, ble: Option<aap::AdvBattery>) -> Battery {
+    let level = |b: Option<(u8, bool)>| b.map(|(percent, charging)| Level { percent, charging });
+    match ble {
+        Some([l, r, c]) => Battery {
+            left: level(l),
+            right: level(r),
+            case: level(c),
+            single: None,
+        },
+        None => Battery {
+            single: level(system.map(|p| (p, false))),
+            ..Default::default()
+        },
+    }
 }
 
 fn single_instance() -> Option<std::fs::File> {
@@ -913,6 +940,23 @@ mod tests {
             super::adoptable(devices, &[]).map(|d| d.mac),
             Some("AA:AA:AA:AA:AA:AA".into())
         );
+    }
+
+    #[test]
+    fn battery_without_aap_is_never_stale() {
+        use crate::state::Level;
+        let lv = |percent, charging| Some(Level { percent, charging });
+        // Fresh broadcast: each part, the system figure is dropped.
+        let b = super::fallback_battery(Some(60), Some([Some((50, false)), Some((70, false)), Some((80, true))]));
+        assert_eq!(
+            (b.left, b.right, b.case, b.single),
+            (lv(50, false), lv(70, false), lv(80, true), None)
+        );
+        assert_eq!(b.lowest_pod(), Some(50));
+        // Broadcast gone (case closed): only the system figure, no leftover parts.
+        let b = super::fallback_battery(Some(60), None);
+        assert_eq!((b.left, b.right, b.case, b.single), (None, None, None, lv(60, false)));
+        assert_eq!(super::fallback_battery(None, None), Default::default());
     }
 
     fn has(m: &TrayModel, cmd: &str) -> bool {

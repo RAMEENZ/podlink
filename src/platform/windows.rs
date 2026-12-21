@@ -1,36 +1,47 @@
-//! Windows: devices through WinRT, media keys through the system media
-//! controls (SMTC), toast notifications and a notification-area icon.
+//! Windows: devices through WinRT, connection and volume through the audio
+//! endpoints, media keys through the system media controls (SMTC), toast
+//! notifications and a notification-area icon.
 //!
-//! Windows gives applications no access to the L2CAP channel AirPods use for
-//! their settings (that needs a kernel driver), so noise control, ear
-//! detection and AirPods settings stay Linux-only. Pairing and connecting go
-//! through the system's Bluetooth settings; the battery comes from the
-//! hands-free profile, like in Windows' own settings.
+//! Windows gives applications no L2CAP sockets: the AirPods channel (noise
+//! control, ear detection, settings) needs the PodLink driver (driver/), which
+//! loads only once signed by Microsoft. The battery of each bud comes from the
+//! AirPods' Bluetooth LE broadcasts instead.
 
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use windows::Devices::Bluetooth::Advertisement::{
+    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
+};
 use windows::Devices::Bluetooth::BluetoothDevice;
-use windows::Devices::Enumeration::DeviceInformation;
 use windows::Devices::Enumeration::Pnp::{PnpObject, PnpObjectType};
+use windows::Devices::Enumeration::{
+    DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds, DevicePairingRequestedEventArgs,
+    DevicePairingResultStatus, DeviceUnpairingResultStatus, DeviceWatcher,
+};
 use windows::Foundation::Collections::{IIterable, IMapView};
-use windows::Foundation::IReference;
+use windows::Foundation::{IReference, TypedEventHandler};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as MediaManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
+use windows::Storage::Streams::DataReader;
 use windows::core::{GUID, HSTRING, IInspectable, Interface};
 
 use super::{Action, Device, Entry, OnAction, Res, TrayModel, TrayUpdate};
+use crate::aap::{AdvBattery, proximity_battery};
 use crate::state::{AudioMode, Caps};
 
 pub const CAPS: Caps = Caps {
-    connect: false,
+    connect: true,
+    // Needs the PodLink driver, which Windows loads only once signed by Microsoft.
     aap: false,
+    // Windows switches between music and call profiles by itself.
     audio_mode: false,
 };
 
@@ -47,6 +58,7 @@ fn err(e: windows::core::Error) -> String {
 const P_ADDRESS: &str = "System.Devices.Aep.DeviceAddress";
 const P_CONNECTED: &str = "System.Devices.Aep.IsConnected";
 const P_CONTAINER: &str = "System.Devices.Aep.ContainerId";
+const P_SIGNAL: &str = "System.Devices.Aep.SignalStrength";
 /// DEVPKEY_Bluetooth_Battery, set by the hands-free driver.
 const P_BATTERY: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
 
@@ -79,6 +91,43 @@ fn guid_aqs(g: &GUID) -> String {
     )
 }
 
+fn props_wanted() -> IIterable<HSTRING> {
+    [P_ADDRESS, P_CONNECTED, P_CONTAINER, P_SIGNAL]
+        .map(HSTRING::from)
+        .to_vec()
+        .into()
+}
+
+/// A device as WinRT lists it, with its container id (battery, audio endpoints).
+fn to_device(info: &DeviceInformation, paired: bool) -> Option<(Device, Option<GUID>)> {
+    let p = info.Properties().ok()?;
+    let name = info.Name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let id = info.Id().ok()?;
+    let audio = BluetoothDevice::FromIdAsync(&id)
+        .and_then(|op| op.join())
+        .and_then(|d| d.ClassOfDevice())
+        .and_then(|c| c.MajorClass())
+        .is_ok_and(|m| m == windows::Devices::Bluetooth::BluetoothMajorClass::AudioVideo);
+    Some((
+        Device {
+            mac: prop_str(&p, P_ADDRESS)?.to_uppercase(),
+            apple: super::looks_apple(&name),
+            audio,
+            connected: prop::<bool>(&p, P_CONNECTED).unwrap_or(false),
+            paired,
+            battery: None,
+            rssi: prop::<i32>(&p, P_SIGNAL).and_then(|s| i16::try_from(s).ok()),
+            path: id.to_string_lossy(),
+            name,
+        },
+        prop::<GUID>(&p, P_CONTAINER),
+    ))
+}
+
+/// Devices seen by the running discovery, by WinRT id.
+static FOUND: Mutex<Option<HashMap<String, Device>>> = Mutex::new(None);
+static WATCHER: Mutex<Option<DeviceWatcher>> = Mutex::new(None);
+
 pub struct Bt;
 
 impl Bt {
@@ -89,41 +138,11 @@ impl Bt {
     /// Paired Bluetooth devices, with the container id to find their battery.
     fn paired(&self) -> Res<Vec<(Device, Option<GUID>)>> {
         let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).map_err(err)?;
-        let props: IIterable<HSTRING> = vec![
-            HSTRING::from(P_ADDRESS),
-            HSTRING::from(P_CONNECTED),
-            HSTRING::from(P_CONTAINER),
-        ]
-        .into();
-        let infos = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector, &props)
+        let infos = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector, &props_wanted())
             .map_err(err)?
             .join()
             .map_err(err)?;
-        let mut out = Vec::new();
-        for info in infos {
-            let Ok(p) = info.Properties() else { continue };
-            let name = info.Name().map(|n| n.to_string_lossy()).unwrap_or_default();
-            let audio = BluetoothDevice::FromIdAsync(&info.Id().unwrap_or_default())
-                .and_then(|op| op.join())
-                .and_then(|d| d.ClassOfDevice())
-                .and_then(|c| c.MajorClass())
-                .is_ok_and(|m| m == windows::Devices::Bluetooth::BluetoothMajorClass::AudioVideo);
-            out.push((
-                Device {
-                    mac: prop_str(&p, P_ADDRESS).unwrap_or_default().to_uppercase(),
-                    apple: super::looks_apple(&name),
-                    audio,
-                    connected: prop::<bool>(&p, P_CONNECTED).unwrap_or(false),
-                    paired: true,
-                    battery: None,
-                    rssi: None,
-                    path: info.Id().map(|i| i.to_string_lossy()).unwrap_or_default(),
-                    name,
-                },
-                prop::<GUID>(&p, P_CONTAINER),
-            ));
-        }
-        Ok(out)
+        Ok(infos.into_iter().filter_map(|i| to_device(&i, true)).collect())
     }
 
     fn battery(container: &GUID) -> Option<u8> {
@@ -139,7 +158,17 @@ impl Bt {
     }
 
     pub fn devices(&self) -> Res<Vec<Device>> {
-        Ok(self.paired()?.into_iter().map(|(d, _)| d).collect())
+        let mut out: Vec<Device> = self.paired()?.into_iter().map(|(d, _)| d).collect();
+        if let Some(found) = FOUND.lock().unwrap().as_ref() {
+            out.extend(
+                found
+                    .values()
+                    .filter(|f| !out.iter().any(|d| d.mac == f.mac))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        Ok(out)
     }
 
     pub fn device(&self, mac: &str) -> Res<Option<Device>> {
@@ -150,56 +179,358 @@ impl Bt {
         else {
             return Ok(None);
         };
+        // After "Disconnect" Windows may keep the Bluetooth link: what counts is the sound.
+        d.connected = d.connected && container.as_ref().is_some_and(audio::active);
         if d.connected {
             d.battery = container.as_ref().and_then(Self::battery);
         }
         Ok(Some(d))
     }
 
-    pub fn connect(&self, _mac: &str) -> Res<()> {
-        open_bluetooth_settings();
-        Ok(())
+    fn container(&self, mac: &str) -> Res<GUID> {
+        self.paired()?
+            .into_iter()
+            .find(|(d, _)| d.mac.eq_ignore_ascii_case(mac))
+            .and_then(|(_, c)| c)
+            .ok_or_else(|| "AirPods inconnus de Windows : appaire-les d'abord.".into())
+    }
+
+    pub fn connect(&self, mac: &str) -> Res<()> {
+        audio::bt_oneshot(&self.container(mac)?, true)
     }
 
     pub fn disconnect(&self, mac: &str) -> Res<()> {
-        self.connect(mac)
+        audio::bt_oneshot(&self.container(mac)?, false)
     }
 
-    /// Pairing happens in Windows' settings; this only adopts a paired device.
     pub fn pair_and_connect(&self, mac: &str) -> Res<Device> {
-        self.device(mac)?
-            .ok_or_else(|| "Appaire d'abord les AirPods dans les paramètres Bluetooth de Windows.".into())
+        let _ = self.stop_discovery();
+        if let Some(d) = self.device(mac)? {
+            return Ok(d);
+        }
+        let id = self
+            .devices()?
+            .into_iter()
+            .find(|d| d.mac.eq_ignore_ascii_case(mac))
+            .map(|d| d.path)
+            .ok_or("AirPods introuvables : relance la recherche.")?;
+        let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(id))
+            .and_then(|op| op.join())
+            .map_err(err)?;
+        let custom = info.Pairing().and_then(|p| p.Custom()).map_err(err)?;
+        // AirPods use "just works" pairing: accept what Windows asks to confirm.
+        let handler =
+            TypedEventHandler::<DeviceInformationCustomPairing, DevicePairingRequestedEventArgs>::new(|_, args| {
+                if let Some(args) = args.as_ref() {
+                    args.Accept()?;
+                }
+                Ok(())
+            });
+        let token = custom.PairingRequested(&handler).map_err(err)?;
+        let kinds = DevicePairingKinds::ConfirmOnly | DevicePairingKinds::ConfirmPinMatch;
+        let status = custom
+            .PairAsync(kinds)
+            .and_then(|op| op.join())
+            .and_then(|r| r.Status())
+            .map_err(err);
+        let _ = custom.RemovePairingRequested(token);
+        match status? {
+            DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => {}
+            s => return Err(format!("Windows a refusé l'appairage (état {}).", s.0)),
+        }
+        // Windows connects new audio devices by itself; give it a moment.
+        for _ in 0..20 {
+            if let Some(d) = self.device(mac)? {
+                let _ = self.connect(mac);
+                return Ok(d);
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        Err("Appairés, mais Windows ne les liste pas encore : réessaie dans un instant.".into())
     }
 
-    /// PodLink stops managing them; they stay paired in Windows.
-    pub fn remove(&self, _mac: &str) -> Res<()> {
-        Ok(())
+    pub fn remove(&self, mac: &str) -> Res<()> {
+        let Some(d) = self.device(mac)? else { return Ok(()) };
+        let status = DeviceInformation::CreateFromIdAsync(&HSTRING::from(d.path))
+            .and_then(|op| op.join())
+            .and_then(|i| i.Pairing())
+            .and_then(|p| p.UnpairAsync())
+            .and_then(|op| op.join())
+            .and_then(|r| r.Status())
+            .map_err(err)?;
+        match status {
+            DeviceUnpairingResultStatus::Unpaired | DeviceUnpairingResultStatus::AlreadyUnpaired => Ok(()),
+            s => Err(format!("Windows n'a pas oublié les AirPods (état {}).", s.0)),
+        }
     }
 
+    /// Watches for unpaired devices until `stop_discovery`; `devices` lists them.
     pub fn start_discovery(&self) -> Res<()> {
+        let mut watcher = WATCHER.lock().unwrap();
+        if watcher.is_some() {
+            return Ok(());
+        }
+        *FOUND.lock().unwrap() = Some(HashMap::new());
+        let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(false).map_err(err)?;
+        let w = DeviceInformation::CreateWatcherAqsFilterAndAdditionalProperties(&selector, &props_wanted())
+            .map_err(err)?;
+        let added = TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(|_, info| {
+            if let Some((d, _)) = info.as_ref().and_then(|i| to_device(i, false))
+                && let Some(found) = FOUND.lock().unwrap().as_mut()
+            {
+                found.insert(d.path.clone(), d);
+            }
+            Ok(())
+        });
+        w.Added(&added).map_err(err)?;
+        w.Start().map_err(err)?;
+        *watcher = Some(w);
         Ok(())
     }
 
     pub fn stop_discovery(&self) -> Res<()> {
+        if let Some(w) = WATCHER.lock().unwrap().take() {
+            let _ = w.Stop();
+        }
+        *FOUND.lock().unwrap() = None;
         Ok(())
     }
+}
+
+// ------------------------------------------------------------------ BLE battery
+
+struct Seen {
+    battery: AdvBattery,
+    rssi: i16,
+    at: Instant,
+}
+
+static BLE: Mutex<Option<Seen>> = Mutex::new(None);
+static BLE_WATCHER: OnceLock<Option<BluetoothLEAdvertisementWatcher>> = OnceLock::new();
+
+/// Battery of each bud and of the case, from the AirPods' Bluetooth LE
+/// broadcasts: no driver needed. Starts listening on the first call.
+pub fn ble_battery() -> Option<AdvBattery> {
+    BLE_WATCHER.get_or_init(|| {
+        start_ble()
+            .map_err(|e| eprintln!("podlink: annonces BLE : {}", err(e)))
+            .ok()
+    });
+    BLE.lock()
+        .unwrap()
+        .as_ref()
+        .filter(|s| s.at.elapsed() < Duration::from_secs(60))
+        .map(|s| s.battery)
+}
+
+fn start_ble() -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
+    let w = BluetoothLEAdvertisementWatcher::new()?;
+    let received = TypedEventHandler::<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementReceivedEventArgs>::new(
+        |_, args| {
+            let Some(args) = args.as_ref() else { return Ok(()) };
+            let rssi = args.RawSignalStrengthInDBm()?;
+            for m in args.Advertisement()?.ManufacturerData()? {
+                if m.CompanyId()? != 0x004c {
+                    continue;
+                }
+                let buf = m.Data()?;
+                let mut bytes = vec![0u8; buf.Length()? as usize];
+                DataReader::FromBuffer(&buf)?.ReadBytes(&mut bytes)?;
+                // 0x20xx: AirPods and Beats models.
+                if let Some((model, battery)) = proximity_battery(&bytes)
+                    && model >> 8 == 0x20
+                {
+                    // shortcut: the broadcast carries no fixed address, so the nearest
+                    // AirPods win; match the model id to the paired ones if neighbours' interfere.
+                    let mut seen = BLE.lock().unwrap();
+                    if seen
+                        .as_ref()
+                        .is_none_or(|s| rssi >= s.rssi - 5 || s.at.elapsed() > Duration::from_secs(10))
+                    {
+                        *seen = Some(Seen {
+                            battery,
+                            rssi,
+                            at: Instant::now(),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    w.Received(&received)?;
+    w.Start()?;
+    Ok(w)
 }
 
 pub fn open_bluetooth_settings() {
     let _ = Command::new("explorer").arg("ms-settings:bluetooth").spawn();
 }
 
-// ------------------------------------------------------------------ audio (handled by Windows)
+// ------------------------------------------------------------------ audio endpoints
 
+/// Connection and volume through the AirPods' audio endpoints (Core Audio).
+mod audio {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_ContainerId;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_UNPLUGGED, IDeviceTopology, IMMDevice, IMMDeviceEnumerator,
+        IPart, MMDeviceEnumerator, eMultimedia, eRender,
+    };
+    use windows::Win32::Media::KernelStreaming::{
+        IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_ONESHOT_DISCONNECT,
+        KSPROPERTY_ONESHOT_RECONNECT, KSPROPERTY_TYPE_GET, KSPROPSETID_BtAudio,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToGUID;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+    };
+    use windows::core::{GUID, HSTRING, Interface, PWSTR, Result};
+
+    fn enumerator() -> Result<IMMDeviceEnumerator> {
+        // SAFETY: COM initialization for this thread; "already initialized" is fine.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        }
+    }
+
+    /// Takes a COM-allocated string.
+    fn take(p: PWSTR) -> String {
+        // SAFETY: `p` comes from COM and is freed exactly once, here.
+        unsafe {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as _));
+            s
+        }
+    }
+
+    fn container(dev: &IMMDevice) -> Option<GUID> {
+        // SAFETY: plain COM calls on a live device.
+        unsafe {
+            let v = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()?
+                .GetValue(&PKEY_Device_ContainerId)
+                .ok()?;
+            PropVariantToGUID(&v).ok()
+        }
+    }
+
+    /// The Bluetooth audio filter behind an endpoint (endpoint → connector → filter).
+    fn bt_control(e: &IMMDeviceEnumerator, endpoint: &IMMDevice) -> Result<IKsControl> {
+        // SAFETY: plain COM calls; the filter id string is freed by `take`.
+        unsafe {
+            let topo: IDeviceTopology = endpoint.Activate(CLSCTX_ALL, None)?;
+            let part: IPart = topo.GetConnector(0)?.GetConnectedTo()?.cast()?;
+            let id = take(part.GetTopologyObject()?.GetDeviceId()?);
+            e.GetDevice(&HSTRING::from(id))?.Activate(CLSCTX_ALL, None)
+        }
+    }
+
+    /// Output endpoints of these AirPods (stereo and hands-free) in the given states.
+    fn endpoints(e: &IMMDeviceEnumerator, airpods: &GUID, states: u32) -> Vec<IMMDevice> {
+        // SAFETY: plain COM calls.
+        unsafe {
+            let Ok(all) = e.EnumAudioEndpoints(eRender, DEVICE_STATE(states)) else {
+                return Vec::new();
+            };
+            (0..all.GetCount().unwrap_or(0))
+                .filter_map(|i| all.Item(i).ok())
+                .filter(|ep| container(ep).as_ref() == Some(airpods))
+                .collect()
+        }
+    }
+
+    /// Whether the AirPods play sound: the Bluetooth link can stay up without it.
+    pub fn active(airpods: &GUID) -> bool {
+        enumerator().is_ok_and(|e| !endpoints(&e, airpods, DEVICE_STATE_ACTIVE.0).is_empty())
+    }
+
+    /// Connects (or disconnects) the AirPods' audio profiles, like the
+    /// "Connect" button of Windows' Bluetooth settings.
+    pub fn bt_oneshot(airpods: &GUID, connect: bool) -> super::Res<()> {
+        let id = if connect {
+            KSPROPERTY_ONESHOT_RECONNECT
+        } else {
+            KSPROPERTY_ONESHOT_DISCONNECT
+        };
+        let prop = KSIDENTIFIER {
+            Anonymous: KSIDENTIFIER_0 {
+                Anonymous: KSIDENTIFIER_0_0 {
+                    Set: KSPROPSETID_BtAudio,
+                    Id: id.0 as u32,
+                    Flags: KSPROPERTY_TYPE_GET,
+                },
+            },
+        };
+        let e = enumerator().map_err(super::err)?;
+        let mut done = false;
+        // Each profile (stereo, hands-free) has its own endpoint and filter.
+        for ep in endpoints(&e, airpods, DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0) {
+            let mut ret = 0;
+            // SAFETY: plain COM call; `prop` outlives it.
+            done |= bt_control(&e, &ep)
+                .and_then(|ks| unsafe {
+                    ks.KsProperty(
+                        &prop,
+                        size_of::<KSIDENTIFIER>() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut ret,
+                    )
+                })
+                .is_ok();
+        }
+        if done {
+            Ok(())
+        } else {
+            Err("Windows ne trouve pas la sortie audio des AirPods : ouvre le boîtier près du PC.".into())
+        }
+    }
+
+    /// The default output, if it belongs to these AirPods: (endpoint id, volume %).
+    pub fn volume(airpods: &GUID) -> Option<(String, u32)> {
+        let e = enumerator().ok()?;
+        // SAFETY: plain COM calls; the id string is freed by `take`.
+        unsafe {
+            let dev = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+            if container(&dev).as_ref() != Some(airpods) {
+                return None;
+            }
+            let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
+            let level = vol.GetMasterVolumeLevelScalar().ok()?;
+            Some((take(dev.GetId().ok()?), (level * 100.0).round() as u32))
+        }
+    }
+
+    pub fn set_volume(endpoint: &str, percent: u32) {
+        let Ok(e) = enumerator() else { return };
+        // SAFETY: plain COM calls.
+        unsafe {
+            if let Ok(vol) = e
+                .GetDevice(&HSTRING::from(endpoint))
+                .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+            {
+                let _ = vol.SetMasterVolumeLevelScalar(percent.min(100) as f32 / 100.0, std::ptr::null());
+            }
+        }
+    }
+}
+
+/// Windows picks the profile (music or call) by itself.
 pub fn apply_audio(_mac: &str, _mode: AudioMode) -> bool {
     false
 }
 
-pub fn sink_volume(_mac: &str) -> Option<(String, u32)> {
-    None
+/// For conversation awareness: the AirPods' volume when they are the output.
+pub fn sink_volume(mac: &str) -> Option<(String, u32)> {
+    audio::volume(&Bt.container(mac).ok()?)
 }
 
-pub fn set_sink_volume(_sink: &str, _percent: u32) {}
+pub fn set_sink_volume(sink: &str, percent: u32) {
+    audio::set_volume(sink, percent);
+}
 
 // ------------------------------------------------------------------ media and notifications
 
@@ -291,9 +622,9 @@ pub fn runtime_dir() -> PathBuf {
     dir
 }
 
-/// Volume and output are Windows' business.
+/// Volume (conversation awareness) goes through Core Audio.
 pub fn audio_available() -> bool {
-    false
+    true
 }
 
 /// Start a child with no console, outliving the caller.
@@ -318,7 +649,7 @@ pub fn autostart_enabled() -> bool {
 }
 
 fn set_autostart_to(exe: &std::path::Path) -> Res<()> {
-    let value = format!("\"{}\"", exe.display());
+    let value = format!("\"{}\" daemon", exe.display());
     if reg(&["add", RUN_KEY, "/v", "PodLink", "/t", "REG_SZ", "/d", &value, "/f"]) {
         Ok(())
     } else {
@@ -340,14 +671,38 @@ fn install_dir() -> PathBuf {
     env_dir("LOCALAPPDATA").join("Programs").join("PodLink")
 }
 
-fn start_menu_link() -> PathBuf {
-    env_dir("APPDATA").join(r"Microsoft\Windows\Start Menu\Programs\PodLink.lnk")
+/// Where `install` puts the program.
+pub fn installed_bin() -> PathBuf {
+    install_dir().join("podlink.exe")
 }
 
-/// Copy to %LOCALAPPDATA%\Programs\PodLink, add a Start menu entry and autostart.
+/// The user's desktop folder (it may live in OneDrive).
+fn desktop_dir() -> PathBuf {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: the returned string is copied, then freed with CoTaskMemFree.
+    unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)
+            .map(|p| {
+                let s = p.to_string().unwrap_or_default();
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+                PathBuf::from(s)
+            })
+            .unwrap_or_else(|_| env_dir("USERPROFILE").join("Desktop"))
+    }
+}
+
+fn shortcuts() -> [PathBuf; 2] {
+    [
+        env_dir("APPDATA").join(r"Microsoft\Windows\Start Menu\Programs\PodLink.lnk"),
+        desktop_dir().join("PodLink.lnk"),
+    ]
+}
+
+/// Copy to %LOCALAPPDATA%\Programs\PodLink, add Start menu and desktop
+/// shortcuts, and autostart.
 pub fn install() -> Res<PathBuf> {
     let dir = install_dir();
-    let bin = dir.join("podlink.exe");
+    let bin = installed_bin();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if exe != bin {
@@ -357,27 +712,31 @@ pub fn install() -> Res<PathBuf> {
         let _ = std::fs::rename(&bin, &old);
         std::fs::copy(&exe, &bin).map_err(|e| e.to_string())?;
     }
-    let script = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.Arguments='ui';$s.Description='Connecter et régler ses AirPods';$s.Save()",
-        start_menu_link().display().to_string().replace('\'', "''"),
-        bin.display().to_string().replace('\'', "''")
-    );
-    let _ = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    for link in shortcuts() {
+        let script = format!(
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.Arguments='ui';$s.Description='Connecter et régler ses AirPods';$s.Save()",
+            link.display().to_string().replace('\'', "''"),
+            bin.display().to_string().replace('\'', "''")
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
     set_autostart_to(&bin)?;
     Ok(bin)
 }
 
 pub fn uninstall() -> Res<()> {
     let _ = set_autostart(false);
-    let _ = std::fs::remove_file(start_menu_link());
+    for link in shortcuts() {
+        let _ = std::fs::remove_file(link);
+    }
     // The running binary cannot delete itself: leave the folder to the user.
     Ok(())
 }
 
-/// Ctrl+C in a console: nothing to restore on Windows (no volume ducking).
+/// Ctrl+C in a console: the daemon runs without one on Windows.
 pub fn on_terminate(_quit: impl FnOnce() + Send + 'static) {}
 
 pub fn reset_signals() {}
@@ -490,4 +849,19 @@ pub fn spawn_tray(model: TrayModel, on_action: OnAction) -> Option<TrayUpdate> {
     Some(Box::new(move |m: TrayModel| {
         let _ = tx.send(m);
     }))
+}
+
+#[cfg(test)]
+mod hw {
+    #[test]
+    #[ignore = "needs paired AirPods as the default output"]
+    fn reads_and_restores_volume() {
+        let mac = super::Bt.devices().unwrap().into_iter().find(|d| d.apple).unwrap().mac;
+        let (sink, vol) = super::sink_volume(&mac).expect("AirPods should be the default output");
+        eprintln!("{sink} {vol}%");
+        super::set_sink_volume(&sink, vol / 2);
+        assert_eq!(super::sink_volume(&mac).unwrap().1, vol / 2);
+        super::set_sink_volume(&sink, vol);
+        assert_eq!(super::sink_volume(&mac).unwrap().1, vol);
+    }
 }

@@ -17,7 +17,9 @@ use state::{MODES, Status};
 
 const USAGE: &str = "PodLink : AirPods sous Linux et Windows
 
-  podlink                 service en arrière-plan (icône dans la barre des tâches)
+  podlink                 ouvre PodLink (au premier lancement : installe aussi menu,
+                          icône sur le bureau et démarrage automatique)
+  podlink daemon          service en arrière-plan (icône dans la barre des tâches)
   podlink ui              ouvre la fenêtre de réglages (--demo : sans AirPods)
   podlink status          état, batterie, mode
   podlink connect | disconnect | toggle
@@ -79,8 +81,7 @@ fn client(cmd: &str, arg: &str) -> Result<(), String> {
     }
     if cmd == "noise" && !st.caps.aap {
         return Err(
-            "Le contrôle du bruit n'est disponible que sous Linux (Windows ne donne pas accès au canal des AirPods)."
-                .into(),
+            "Le contrôle du bruit n'est pas disponible sous Windows : il demande un pilote signé par Microsoft.".into(),
         );
     }
     if cmd == "noise" && !st.aap {
@@ -112,16 +113,29 @@ fn install() -> Result<(), String> {
     Ok(())
 }
 
+/// Double-click on the program: the first time (downloaded copy), install it
+/// with its menu entry, desktop icon and autostart, then open the window.
+fn open() -> Result<(), String> {
+    let bin = platform::installed_bin();
+    if state::self_exe() == bin {
+        return ui::run(false);
+    }
+    install()?;
+    let _ = std::process::Command::new(&bin).arg("ui").spawn();
+    Ok(())
+}
+
 fn main() {
     platform::reset_signals();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = args.first().map(String::as_str).unwrap_or("daemon");
+    let cmd = args.first().map(String::as_str).unwrap_or("open");
     let arg = args.get(1).map(String::as_str).unwrap_or("");
-    if !matches!(cmd, "daemon" | "ui") {
+    if !matches!(cmd, "daemon" | "ui" | "open") {
         platform::attach_console();
     }
     let result = match cmd {
         "daemon" => daemon::run(),
+        "open" => open(),
         "ui" => ui::run(arg == "--demo"),
         "install" => install(),
         "uninstall" => {

@@ -560,7 +560,7 @@ pub fn set_autostart(on: bool) -> Res<()> {
     if on {
         let exe = crate::state::self_exe().display().to_string();
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&path, desktop_entry(&exe)).map_err(|e| e.to_string())
+        std::fs::write(&path, desktop_entry(&format!("{exe} daemon"))).map_err(|e| e.to_string())
     } else {
         match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -569,9 +569,26 @@ pub fn set_autostart(on: bool) -> Res<()> {
     }
 }
 
-/// Copy the binary to ~/.local/bin, add the menu entry, icon and autostart.
+/// Where `install` puts the program.
+pub fn installed_bin() -> PathBuf {
+    home().join(".local/bin/podlink")
+}
+
+/// The desktop folder, in the user's language (xdg-user-dir), if there is one.
+fn desktop_shortcut() -> Option<PathBuf> {
+    let dir = Command::new("xdg-user-dir")
+        .arg("DESKTOP")
+        .output()
+        .ok()
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .filter(|d| d.is_dir() && *d != home())
+        .or_else(|| Some(home().join("Desktop")).filter(|d| d.is_dir()))?;
+    Some(dir.join("podlink.desktop"))
+}
+
+/// Copy the binary to ~/.local/bin, add the menu entry, desktop icon and autostart.
 pub fn install() -> Res<PathBuf> {
-    let bin = home().join(".local/bin/podlink");
+    let bin = installed_bin();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(bin.parent().unwrap()).map_err(|e| e.to_string())?;
     if exe != bin {
@@ -585,24 +602,36 @@ pub fn install() -> Res<PathBuf> {
     std::fs::write(&icon, png(128, &super::app_icon(128))).map_err(|e| e.to_string())?;
     let apps = data_dir().join("applications");
     std::fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
-    std::fs::write(
-        apps.join("podlink.desktop"),
-        desktop_entry(&format!("{} ui", bin.display())),
-    )
-    .map_err(|e| e.to_string())?;
+    let entry = desktop_entry(&format!("{} ui", bin.display()));
+    std::fs::write(apps.join("podlink.desktop"), &entry).map_err(|e| e.to_string())?;
+    if let Some(link) = desktop_shortcut() {
+        use std::os::unix::fs::PermissionsExt;
+        // Desktops only launch shortcuts that are executable (and, on GNOME, trusted).
+        if std::fs::write(&link, &entry).is_ok() {
+            let _ = std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755));
+            let _ = Command::new("gio")
+                .args(["set", &link.display().to_string(), "metadata::trusted", "true"])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
     let autostart = autostart_path();
     std::fs::create_dir_all(autostart.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&autostart, desktop_entry(&bin.display().to_string())).map_err(|e| e.to_string())?;
+    std::fs::write(&autostart, desktop_entry(&format!("{} daemon", bin.display()))).map_err(|e| e.to_string())?;
     Ok(bin)
 }
 
 pub fn uninstall() -> Res<()> {
     for p in [
-        home().join(".local/bin/podlink"),
-        data_dir().join("applications/podlink.desktop"),
-        icon_path(),
-        autostart_path(),
-    ] {
+        Some(installed_bin()),
+        Some(data_dir().join("applications/podlink.desktop")),
+        Some(icon_path()),
+        Some(autostart_path()),
+        desktop_shortcut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let _ = std::fs::remove_file(p);
     }
     Ok(())
@@ -664,6 +693,11 @@ pub fn png_rect(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 
 /// Nothing to open: pairing happens in PodLink itself on Linux.
 pub fn open_bluetooth_settings() {}
+
+/// Linux reads the battery of each bud over AAP.
+pub fn ble_battery() -> Option<crate::aap::AdvBattery> {
+    None
+}
 
 // ------------------------------------------------------------------ tray
 
