@@ -33,12 +33,12 @@ pub fn explain(err: impl std::fmt::Display) -> String {
         || msg.contains("Page Timeout")
         || msg.contains("Host is down")
     {
-        "Les AirPods ne répondent pas : ouvre le boîtier près du PC. Si ça persiste, mets « ControllerMode = bredr » dans /etc/bluetooth/main.conf puis redémarre le service bluetooth."
+        "Les AirPods ne répondent pas : ouvre le boîtier près du PC. Vérifie qu’ils ne sont pas déjà connectés à un autre appareil."
     } else if msg.contains("AuthenticationFailed")
         || msg.contains("AuthenticationRejected")
         || msg.contains("AuthenticationCanceled")
     {
-        "Remets les AirPods en mode appairage (bouton arrière du boîtier jusqu'au voyant blanc clignotant) et réessaie."
+        "Remets les AirPods en mode appairage. Quand le voyant clignote en blanc, réessaie."
     } else if msg.contains("AlreadyConnected") {
         return "Déjà connectés.".into();
     } else {
@@ -60,12 +60,14 @@ fn get_str(p: &Props, k: &str) -> Option<String> {
 
 pub struct Bt {
     conn: Connection,
+    discovery: std::cell::RefCell<Option<String>>,
 }
 
 impl Bt {
     pub fn new() -> Res<Self> {
         Ok(Self {
             conn: Connection::system().map_err(explain)?,
+            discovery: Default::default(),
         })
     }
 
@@ -108,11 +110,12 @@ impl Bt {
             };
             let class = d.get("Class").and_then(|v| v.downcast_ref::<u32>().ok()).unwrap_or(0);
             let icon = get_str(d, "Icon").unwrap_or_default();
+            let audio = (class >> 8) & 0x1f == 0x04 || icon.starts_with("audio");
             out.push(Device {
                 mac: get_str(d, "Address").unwrap_or_default(),
                 apple: super::looks_apple(&name)
-                    || get_str(d, "Modalias").is_some_and(|m| m.to_lowercase().starts_with("bluetooth:v004c")),
-                audio: (class >> 8) & 0x1f == 0x04 || icon.starts_with("audio"),
+                    || audio && get_str(d, "Modalias").is_some_and(|m| m.to_lowercase().starts_with("bluetooth:v004c")),
+                audio,
                 connected: get_bool(d, "Connected"),
                 paired: get_bool(d, "Paired"),
                 battery: ifaces
@@ -128,21 +131,20 @@ impl Bt {
     }
 
     pub fn device(&self, mac: &str) -> Res<Option<Device>> {
-        Ok(self.devices()?.into_iter().find(|d| d.mac.eq_ignore_ascii_case(mac)))
+        Ok(self
+            .devices()?
+            .into_iter()
+            .filter(|d| d.mac.eq_ignore_ascii_case(mac))
+            .min_by_key(|d| (!d.connected, !d.paired, d.path.clone())))
     }
 
-    /// Path of the first adapter, switched on if needed.
-    pub fn adapter(&self) -> Res<String> {
-        let objs = self.objects()?;
-        let (path, ifaces) = objs
-            .iter()
-            .find(|(_, i)| i.contains_key(ADAPTER))
-            .ok_or("Aucun adaptateur Bluetooth trouvé.")?;
-        if !get_bool(&ifaces[ADAPTER], "Powered") {
-            self.set_prop(path, ADAPTER, "Powered", Value::from(true))?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-        Ok(path.to_string())
+    fn powered_adapter(&self) -> Res<String> {
+        self.objects()?
+            .into_iter()
+            .filter(|(_, i)| i.get(ADAPTER).is_some_and(|p| get_bool(p, "Powered")))
+            .map(|(path, _)| path.to_string())
+            .min()
+            .ok_or_else(|| "Active le Bluetooth dans les paramètres du système, puis relance la recherche.".into())
     }
 
     fn known(&self, mac: &str) -> Res<Device> {
@@ -151,7 +153,6 @@ impl Bt {
     }
 
     pub fn connect(&self, mac: &str) -> Res<()> {
-        self.adapter()?;
         let d = self.known(mac)?;
         self.call(&d.path, DEVICE, "Connect", &())
     }
@@ -162,38 +163,42 @@ impl Bt {
     }
 
     pub fn pair_and_connect(&self, mac: &str) -> Res<Device> {
-        let _ = self.stop_discovery();
         let d = self.known(mac)?;
         if !d.paired {
             self.call(&d.path, DEVICE, "Pair", &())?;
         }
         self.set_prop(&d.path, DEVICE, "Trusted", Value::from(true))?;
-        self.call(&d.path, DEVICE, "Connect", &())?;
+        if !self.known(mac)?.connected {
+            self.call(&d.path, DEVICE, "Connect", &())?;
+        }
         Ok(d)
     }
 
     pub fn remove(&self, mac: &str) -> Res<()> {
         let d = self.known(mac)?;
-        let adapter = self.adapter()?;
+        let (adapter, _) = d.path.rsplit_once('/').ok_or("Chemin Bluetooth invalide")?;
         let path = zbus::zvariant::ObjectPath::try_from(d.path.as_str()).map_err(explain)?;
-        self.call(&adapter, ADAPTER, "RemoveDevice", &(path,))
+        self.call(adapter, ADAPTER, "RemoveDevice", &(path,))
     }
 
     pub fn start_discovery(&self) -> Res<()> {
-        let adapter = self.adapter()?;
+        if self.discovery.borrow().is_some() {
+            return Ok(());
+        }
+        let adapter = self.powered_adapter()?;
         let mut filter: HashMap<&str, Value> = HashMap::new();
         filter.insert("Transport", Value::from("auto"));
         self.call(&adapter, ADAPTER, "SetDiscoveryFilter", &(filter,))?;
-        match self.call(&adapter, ADAPTER, "StartDiscovery", &()) {
-            Err(e) if e.contains("InProgress") => Ok(()),
-            r => r,
-        }
+        self.call(&adapter, ADAPTER, "StartDiscovery", &())?;
+        self.discovery.replace(Some(adapter));
+        Ok(())
     }
 
     pub fn stop_discovery(&self) -> Res<()> {
-        let adapter = self.adapter()?;
+        let Some(adapter) = self.discovery.take() else {
+            return Ok(());
+        };
         match self.call(&adapter, ADAPTER, "StopDiscovery", &()) {
-            // Already stopped (by BlueZ or another client): that is what we wanted.
             Err(e) if e.contains("No discovery started") => Ok(()),
             r => r,
         }
@@ -213,23 +218,28 @@ enum Pactl {
 
 fn pactl_mode() -> Pactl {
     static MODE: std::sync::OnceLock<Pactl> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let json = Command::new("pactl").args(["-f", "json", "info"]).output();
-        let mode = match json {
-            Err(_) => Pactl::Missing,
-            Ok(o) if o.status.success() && serde_json::from_slice::<serde_json::Value>(&o.stdout).is_ok() => {
-                Pactl::Json
-            }
-            Ok(_) if Command::new("pactl").arg("info").output().is_ok_and(|o| o.status.success()) => Pactl::Text,
-            Ok(_) => Pactl::Missing,
-        };
-        if mode == Pactl::Missing {
-            eprintln!(
-                "podlink: pactl introuvable ou sans serveur audio : choix de la sortie et baisse du son désactivés (installe pipewire-pulse ou pulseaudio-utils)"
-            );
+    if let Some(mode) = MODE.get() {
+        return *mode;
+    }
+    let json = Command::new("pactl").args(["-f", "json", "info"]).output();
+    let mode = match json {
+        Err(_) => Pactl::Missing,
+        Ok(o) if o.status.success() && serde_json::from_slice::<serde_json::Value>(&o.stdout).is_ok() => Pactl::Json,
+        Ok(_)
+            if Command::new("pactl")
+                .arg("info")
+                .output()
+                .is_ok_and(|o| o.status.success()) =>
+        {
+            Pactl::Text
         }
-        mode
-    })
+        Ok(_) => Pactl::Missing,
+    };
+    // PipeWire may still be starting when the desktop opens the session.
+    if mode != Pactl::Missing {
+        let _ = MODE.set(mode);
+    }
+    mode
 }
 
 /// Choosing the output and lowering the volume need pactl.
@@ -249,6 +259,7 @@ fn pactl_json(args: &[&str]) -> Vec<serde_json::Value> {
 
 fn pactl_text(args: &[&str]) -> String {
     Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(args)
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -294,7 +305,9 @@ fn short_name(list: &str, mac: &str) -> Option<String> {
 fn text_volume(list: &str, sink: &str) -> Option<u32> {
     let mut lines = list.lines().skip_while(|l| l.trim() != format!("Name: {sink}"));
     lines.next()?;
-    let line = lines.find(|l| l.trim_start().starts_with("Volume:"))?;
+    let line = lines
+        .take_while(|l| !l.starts_with("Sink #"))
+        .find(|l| l.trim_start().starts_with("Volume:"))?;
     line.split_whitespace()
         .filter_map(|w| w.strip_suffix('%')?.parse::<u32>().ok())
         .max()
@@ -306,6 +319,38 @@ fn name_of(kind: &str, mac: &str) -> Option<String> {
         Pactl::Text => short_name(&pactl_text(&["list", "short", kind]), mac),
         Pactl::Missing => None,
     }
+}
+
+fn profile_names(mode: AudioMode) -> &'static [&'static str] {
+    match mode {
+        AudioMode::Music => &["a2dp-sink", "a2dp_sink"],
+        AudioMode::Call => &[
+            "headset-head-unit",
+            "headset_head_unit",
+            "handsfree_head_unit",
+            "handsfree-head-unit",
+        ],
+    }
+}
+
+fn profile_for(card: &serde_json::Value, mode: AudioMode) -> Option<&str> {
+    let names = profile_names(mode);
+    card["profiles"]
+        .as_object()?
+        .iter()
+        .filter(|(name, p)| {
+            names.iter().any(|prefix| name.starts_with(prefix))
+                && p["available"].as_bool() != Some(false)
+                && p["available"] != "no"
+        })
+        .max_by_key(|(name, p)| {
+            (
+                card["active_profile"].as_str() == Some(name.as_str()),
+                names.contains(&name.as_str()),
+                p["priority"].as_u64().unwrap_or_default(),
+            )
+        })
+        .map(|(name, _)| name.as_str())
 }
 
 /// Put the AirPods card in the wanted profile and make it the default output (and input for calls).
@@ -323,45 +368,29 @@ pub fn apply_audio(mac: &str, mode: AudioMode) -> bool {
         wait();
     }
     let Some(card) = card else { return false };
-    let prefix = match mode {
-        AudioMode::Music => "a2dp-sink",
-        AudioMode::Call => "headset-head-unit",
-    };
     if pactl_mode() == Pactl::Json {
         let info = find("cards", mac).unwrap_or_default();
-        let available: Vec<String> = info["profiles"]
-            .as_object()
-            .map(|p| {
-                p.iter()
-                    .filter(|(n, v)| n.starts_with(prefix) && v["available"].as_bool().unwrap_or(true))
-                    .map(|(n, _)| n.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Plain "a2dp-sink" lets PipeWire choose the best codec (AAC for AirPods).
-        let profile = available.iter().find(|n| *n == prefix).or(available.first());
-        if let Some(profile) = profile
-            && info["active_profile"].as_str() != Some(profile)
-        {
-            pactl(&["set-card-profile", &card, profile]);
-        }
-    } else {
-        // PulseAudio spells profiles with underscores; try the usual names.
-        let names: &[&str] = match mode {
-            AudioMode::Music => &["a2dp-sink", "a2dp_sink"],
-            AudioMode::Call => &["headset-head-unit", "headset_head_unit", "handsfree_head_unit"],
+        let Some(profile) = profile_for(&info, mode) else {
+            return false;
         };
-        let _ = names.iter().any(|p| pactl(&["set-card-profile", &card, p]));
+        if info["active_profile"].as_str() != Some(profile) && !pactl(&["set-card-profile", &card, profile]) {
+            return false;
+        }
+    } else if !profile_names(mode)
+        .iter()
+        .any(|p| pactl(&["set-card-profile", &card, p]))
+    {
+        return false;
     }
     for _ in 0..10 {
         if let Some(sink) = name_of("sinks", mac) {
-            pactl(&["set-default-sink", &sink]);
-            if mode == AudioMode::Call
-                && let Some(src) = name_of("sources", mac)
+            let source = (mode == AudioMode::Call).then(|| name_of("sources", mac)).flatten();
+            if (mode == AudioMode::Music || source.is_some())
+                && pactl(&["set-default-sink", &sink])
+                && source.is_none_or(|src| pactl(&["set-default-source", &src]))
             {
-                pactl(&["set-default-source", &src]);
+                return true;
             }
-            return true;
         }
         wait();
     }
@@ -449,7 +478,8 @@ impl Desktop {
 
     /// Desktop notification; `replaces` lets a new one take the place of the previous one.
     pub fn notify(&self, replaces: u32, summary: &str, body: &str, icon: &str) -> u32 {
-        let hints: HashMap<&str, Value> = HashMap::new();
+        let hints = HashMap::from([("desktop-entry", Value::from("podlink"))]);
+        let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         self.conn
             .call_method(
                 Some("org.freedesktop.Notifications"),
@@ -522,19 +552,43 @@ GenericName=AirPods
 Comment=Connecter et régler ses AirPods
 Exec={exec}
 Icon={icon}
-Categories=Utility;AudioVideo;
-Keywords=airpods;bluetooth;casque;écouteurs;anc;transparence;
+Categories=AudioVideo;Audio;
+StartupWMClass=podlink
+Keywords=bluetooth;casque;écouteurs;anc;transparence;
 StartupNotify=false
 ";
 
-fn desktop_entry(exec: &str) -> String {
+fn desktop_exec(path: &std::path::Path, command: &str) -> String {
+    let mut quoted = String::new();
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '"' | '$' | '\x60' => quoted.push_str(r"\\"),
+            '\\' => {
+                quoted.push_str(r"\\\\");
+                continue;
+            }
+            '%' => quoted.push('%'),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    format!(r#""{quoted}" {command}"#)
+}
+
+fn desktop_entry(bin: &std::path::Path, command: &str) -> String {
+    let exec = desktop_exec(bin, command);
     let icon = icon_path();
     let icon = if icon.exists() {
         icon.display().to_string()
     } else {
         "audio-headphones".into()
     };
-    DESKTOP_ENTRY.replace("{exec}", exec).replace("{icon}", &icon)
+    let mut entry = DESKTOP_ENTRY.replace("{exec}", &exec).replace("{icon}", &icon);
+    if command == "ui" {
+        let toggle = desktop_exec(bin, "toggle");
+        entry.push_str(&format!("Actions=Toggle;\n\n[Desktop Action Toggle]\nName=Connecter ou déconnecter les AirPods\nExec={toggle}\nIcon=audio-headphones\n"));
+    }
+    entry
 }
 
 fn autostart_path() -> PathBuf {
@@ -558,9 +612,9 @@ pub fn autostart_enabled() -> bool {
 pub fn set_autostart(on: bool) -> Res<()> {
     let path = autostart_path();
     if on {
-        let exe = crate::state::self_exe().display().to_string();
+        let exe = crate::state::self_exe();
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&path, desktop_entry(&format!("{exe} daemon"))).map_err(|e| e.to_string())
+        std::fs::write(&path, desktop_entry(&exe, "daemon --silent")).map_err(|e| e.to_string())
     } else {
         match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -589,6 +643,7 @@ fn desktop_shortcut() -> Option<PathBuf> {
 /// Copy the binary to ~/.local/bin, add the menu entry, desktop icon and autostart.
 pub fn install() -> Res<PathBuf> {
     let bin = installed_bin();
+    let enable = !bin.exists() || autostart_enabled();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(bin.parent().unwrap()).map_err(|e| e.to_string())?;
     if exe != bin {
@@ -602,7 +657,7 @@ pub fn install() -> Res<PathBuf> {
     std::fs::write(&icon, png(128, &super::app_icon(128))).map_err(|e| e.to_string())?;
     let apps = data_dir().join("applications");
     std::fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
-    let entry = desktop_entry(&format!("{} ui", bin.display()));
+    let entry = desktop_entry(&bin, "ui");
     std::fs::write(apps.join("podlink.desktop"), &entry).map_err(|e| e.to_string())?;
     if let Some(link) = desktop_shortcut() {
         use std::os::unix::fs::PermissionsExt;
@@ -615,9 +670,11 @@ pub fn install() -> Res<PathBuf> {
                 .status();
         }
     }
-    let autostart = autostart_path();
-    std::fs::create_dir_all(autostart.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&autostart, desktop_entry(&format!("{} daemon", bin.display()))).map_err(|e| e.to_string())?;
+    if enable {
+        let autostart = autostart_path();
+        std::fs::create_dir_all(autostart.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&autostart, desktop_entry(&bin, "daemon --silent")).map_err(|e| e.to_string())?;
+    }
     Ok(bin)
 }
 
@@ -632,7 +689,11 @@ pub fn uninstall() -> Res<()> {
     .into_iter()
     .flatten()
     {
-        let _ = std::fs::remove_file(p);
+        if let Err(e) = std::fs::remove_file(&p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("{} : {e}", p.display()));
+        }
     }
     Ok(())
 }
@@ -846,9 +907,93 @@ pub fn reset_signals() {
 /// Nothing to do: a terminal-started process already has its console.
 pub fn attach_console() {}
 
+/// Inspect the current session without starting the daemon or changing routing.
+pub fn diagnose() -> Res<()> {
+    let devices = Bt::new()?.devices()?;
+    println!(
+        "BlueZ accessible · pactl {}",
+        match pactl_mode() {
+            Pactl::Json => "disponible (JSON)",
+            Pactl::Text => "disponible (texte)",
+            Pactl::Missing => "indisponible",
+        }
+    );
+    if let Some(st) = crate::ipc::status() {
+        println!("Service actif · canal AAP {}", if st.aap { "ouvert" } else { "fermé" });
+        crate::print_status(&st);
+    } else {
+        println!("Service PodLink arrêté ou inaccessible.");
+    }
+    let mut found = false;
+    for d in devices.iter().filter(|d| d.apple && d.connected) {
+        found = true;
+        let card = find("cards", &d.mac);
+        let profile = card
+            .as_ref()
+            .and_then(|c| c["active_profile"].as_str())
+            .unwrap_or("inconnu");
+        println!(
+            "{} · profil {profile} · sortie {} · batterie BlueZ {}",
+            d.name,
+            if name_of("sinks", &d.mac).is_some() {
+                "détectée"
+            } else {
+                "absente"
+            },
+            d.battery.map_or("inconnue".into(), |v| format!("{v} %"))
+        );
+    }
+    if !found {
+        println!("Aucun appareil Apple connecté.");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{short_name, text_volume};
+
+    #[test]
+    #[ignore = "Requires connected AirPods, pactl and a running daemon"]
+    fn live_airpods() {
+        let st = crate::ipc::status().expect("Service PodLink");
+        let mac = st.config.mac.as_deref().unwrap();
+        assert!(super::Bt::new().unwrap().known(mac).unwrap().connected);
+        assert!(super::sink_volume(mac).is_some());
+        assert!(st.connected && st.aap && st.battery.lowest_pod().is_some());
+    }
+
+    #[test]
+    fn desktop_path_with_spaces_and_percent() {
+        assert_eq!(
+            super::desktop_exec(std::path::Path::new("/home/a b/100%/podlink"), "ui"),
+            r#""/home/a b/100%%/podlink" ui"#
+        );
+    }
+
+    #[test]
+    fn profiles_prefer_active_codec_and_skip_unavailable() {
+        let profiles = serde_json::json!({"profiles":{
+            "a2dp-sink": {"available":true},
+            "a2dp-sink-sbc": {"available":true},
+            "headset-head-unit":{"available":false},
+            "headset-head-unit-msbc":{"available":true}
+        }, "active_profile":"a2dp-sink-sbc"});
+        assert_eq!(
+            super::profile_for(&profiles, super::AudioMode::Music),
+            Some("a2dp-sink-sbc")
+        );
+        assert_eq!(
+            super::profile_for(&profiles, super::AudioMode::Call),
+            Some("headset-head-unit-msbc")
+        );
+        let pulse = serde_json::json!({"profiles":{"a2dp_sink":{},"handsfree_head_unit":{}}});
+        assert_eq!(
+            super::profile_for(&pulse, super::AudioMode::Call),
+            Some("handsfree_head_unit")
+        );
+        assert_eq!(super::profile_for(&pulse, super::AudioMode::Music), Some("a2dp_sink"));
+    }
 
     #[test]
     fn old_pactl_text_output() {
@@ -866,5 +1011,9 @@ mod tests {
         assert_eq!(text_volume(long, "bluez_sink.AA_BB_CC_DD_EE_FF.a2dp_sink"), Some(45));
         assert_eq!(text_volume(long, "alsa_output.pci-0000.analog-stereo"), Some(100));
         assert_eq!(text_volume(long, "missing"), None);
+        assert_eq!(
+            text_volume("Name: first\nSink #2\nName: second\nVolume: 90%", "first"),
+            None
+        );
     }
 }

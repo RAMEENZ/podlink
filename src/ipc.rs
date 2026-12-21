@@ -2,7 +2,7 @@
 //! socket in the user's runtime directory on Linux, a named pipe on Windows.
 //! One JSON request per connection, one JSON line back.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::thread;
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ fn name() -> io::Result<Name<'static>> {
 
 fn request(cmd: &str, arg: &str) -> io::Result<String> {
     let mut conn = Stream::connect(name()?)?;
+    #[cfg(unix)]
+    conn.set_recv_timeout(Some(Duration::from_secs(5)))?;
     let mut line = serde_json::to_string(&Request {
         cmd: cmd.into(),
         arg: arg.into(),
@@ -54,7 +56,14 @@ pub fn status() -> Option<Status> {
 
 /// Queue a command in the daemon; results show up in the status (busy / error).
 pub fn command(cmd: &str, arg: &str) -> io::Result<()> {
-    request(cmd, arg).map(|_| ())
+    let reply = request(cmd, arg)?;
+    if reply.trim() != r#""ok""# {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Commande non confirmée par PodLink",
+        ));
+    }
+    Ok(())
 }
 
 /// Serve requests in the background: `handler` answers each one with a line.
@@ -70,9 +79,16 @@ pub fn serve(handler: impl Fn(Request) -> String + Send + Sync + 'static) -> io:
         for conn in listener.incoming().filter_map(Result::ok) {
             let handler = handler.clone();
             thread::spawn(move || {
-                let mut reader = BufReader::new(&conn);
+                #[cfg(unix)]
+                {
+                    let timeout = Some(Duration::from_secs(5));
+                    if conn.set_recv_timeout(timeout).is_err() || conn.set_send_timeout(timeout).is_err() {
+                        return;
+                    }
+                }
+                let mut reader = BufReader::new(&conn).take(4096);
                 let mut line = String::new();
-                if reader.read_line(&mut line).is_err() {
+                if reader.read_line(&mut line).is_err() || !line.ends_with('\n') {
                     return;
                 }
                 let Ok(req) = serde_json::from_str::<Request>(&line) else {

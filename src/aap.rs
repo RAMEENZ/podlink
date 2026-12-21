@@ -96,6 +96,9 @@ pub fn parse(p: &[u8]) -> Option<Event> {
     match p[4] {
         OP_BATTERY => {
             let count = *body.first()? as usize;
+            if count == 0 || body.len() < 1 + 5 * count {
+                return None;
+            }
             let entries = body[1..]
                 .as_chunks::<5>()
                 .0
@@ -480,6 +483,7 @@ mod tests {
             0x04, 0x01, 0x37, 0x01, 0x01, // left 55 charging
             0x08, 0x01, 0x20, 0x04, 0x01, // case 32 disconnected
         ];
+        assert!(parse(&p[..p.len() - 1]).is_none());
         let Some(Event::Battery(b)) = parse(&p) else { panic!() };
         assert_eq!(b.len(), 3);
         assert_eq!(

@@ -81,10 +81,27 @@ impl Config {
 
     pub fn save(&self) {
         let path = config_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        if let Err(e) = self.save_to(&path) {
+            eprintln!("podlink: enregistrement de {} impossible : {e}", path.display());
         }
-        let _ = std::fs::write(path, serde_json::to_vec_pretty(self).unwrap_or_default());
+    }
+
+    fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.write(true).create(true).truncate(true).open(&tmp)?;
+        serde_json::to_writer_pretty(&file, self)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(tmp, path)
     }
 }
 
@@ -256,6 +273,9 @@ mod tests {
         let c = Config::load_from(&path);
         assert_eq!(c.mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         assert_eq!(c.low_battery, 20);
+        c.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).mac, c.mac);
+        assert!(!path.with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

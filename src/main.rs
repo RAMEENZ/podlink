@@ -21,6 +21,7 @@ const USAGE: &str = "PodLink : AirPods sous Linux et Windows
                           icône sur le bureau et démarrage automatique)
   podlink daemon          service en arrière-plan (icône dans la barre des tâches)
   podlink ui              ouvre la fenêtre de réglages (--demo : sans AirPods)
+  podlink diagnostic      vérifie BlueZ et la sortie audio (Linux)
   podlink status          état, batterie, mode
   podlink connect | disconnect | toggle
   podlink mode off|anc|transparency|adaptive
@@ -107,8 +108,13 @@ fn install() -> Result<(), String> {
         state::spawn_daemon_from(&bin);
     }
     println!(
-        "Installé : {}\nMenu : PodLink · Démarrage automatique : activé",
-        bin.display()
+        "Installé : {}\nMenu : PodLink · Démarrage automatique : {}",
+        bin.display(),
+        if platform::autostart_enabled() {
+            "activé"
+        } else {
+            "désactivé"
+        }
     );
     Ok(())
 }
@@ -134,7 +140,9 @@ fn main() {
         platform::attach_console();
     }
     let result = match cmd {
-        "daemon" => daemon::run(),
+        #[cfg(target_os = "linux")]
+        "diagnostic" => platform::diagnose(),
+        "daemon" => daemon::run(arg == "--silent"),
         "open" => open(),
         "ui" => ui::run(arg == "--demo"),
         "install" => install(),

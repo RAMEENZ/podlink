@@ -73,10 +73,11 @@ Ce que PodLink apporte en plus :
 
 ## Utilisation
 
-La fenêtre suffit : menu « PodLink » ou clic sur l'icône. Clic gauche sur l'icône pour ouvrir ou fermer la fenêtre, clic droit pour le menu. Sous Linux, le clic milieu connecte ou déconnecte.
+La fenêtre suffit : menu « PodLink » ou clic sur l'icône. Clic gauche sur l'icône pour ouvrir ou fermer la fenêtre, clic droit pour le menu. Sous Linux, le clic milieu connecte ou déconnecte. Le lanceur propose aussi cette action dans son menu contextuel sur les bureaux compatibles. À l’ouverture de session, PodLink reste discret même si aucune paire n’est configurée. Ouvre la fenêtre pour démarrer la recherche. Active d’abord le Bluetooth dans les paramètres système.
 
 Depuis un terminal :
 
+    podlink diagnostic              # Linux, sans démarrer le service ni modifier le son
     podlink status                  # état, batterie, mode
     podlink connect | disconnect | toggle
     podlink mode off|anc|transparency|adaptive    # pour des raccourcis clavier (Linux)
@@ -89,8 +90,8 @@ Depuis un terminal :
 - **Il faut** BlueZ (présent partout) et, pour le choix de la sortie audio et la baisse du son, `pactl` (`pipewire-pulse` ou `pulseaudio-utils`).
 - **Pas d'icône sous GNOME :** installe l'extension « AppIndicator ». KDE, Xfce, Cinnamon, Budgie et LXQt l'affichent sans rien ajouter.
 - **Le double-clic ouvre le fichier au lieu de le lancer :** clic droit, puis « Exécuter ».
-- **La connexion échoue** (`page-timeout`, `le-connection-abort`) : mets `ControllerMode = bredr` dans `/etc/bluetooth/main.conf`, puis lance `sudo systemctl restart bluetooth`.
-- **Des fonctions avancées manquent :** ajoute `DeviceID = bluetooth:004C:0000:0000` dans la section `[General]` du même fichier (le PC se présente alors comme un appareil Apple), puis redémarre bluetooth.
+- **La connexion échoue**. Ouvre le boîtier près du PC et vérifie si un autre appareil utilise déjà les AirPods. Lance `podlink diagnostic` pour contrôler BlueZ, le profil audio et la sortie.
+- **La batterie BlueZ est inconnue**. Si le canal AAP est ouvert, regarde les niveaux gauche et droit affichés par PodLink. Le boîtier peut rester absent tant qu’il ne transmet pas son niveau.
 - **Journaux :** `podlink daemon` dans un terminal ; `PODLINK_DEBUG=1 podlink daemon` affiche aussi chaque échange avec les AirPods.
 
 **Windows**
@@ -101,6 +102,8 @@ Depuis un terminal :
 Hors de portée en dehors d'un appareil Apple : rythme cardiaque, traduction en direct, test auditif, partage audio.
 
 ## Pour les développeurs
+
+La [revue Linux](docs/revue-linux.md) décrit les contrôles réalisés et les essais matériels à reproduire.
 
     cargo build --release
 

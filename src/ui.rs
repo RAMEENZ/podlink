@@ -140,7 +140,11 @@ fn backend(ctx: egui::Context, shared: Shared, rx: Receiver<(String, String)>) {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(first) => {
                 for (cmd, arg) in std::iter::once(first).chain(rx.try_iter()) {
-                    let _ = ipc::command(&cmd, &arg);
+                    if cmd == "retry_service" {
+                        spawned = false;
+                    } else {
+                        let _ = ipc::command(&cmd, &arg);
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -194,6 +198,7 @@ struct App {
     shared: Shared,
     tx: Sender<(String, String)>,
     pairing: bool,
+    started: std::time::Instant,
     /// Slider being dragged (control id, value): sent to the AirPods on release.
     slider: Option<(u8, f32)>,
     /// Mode clicked but not yet confirmed by the AirPods, for instant feedback.
@@ -243,6 +248,7 @@ impl App {
             shared,
             tx,
             pairing: false,
+            started: std::time::Instant::now(),
             slider: None,
             pending_mode: None,
             icon: Some(icon),
@@ -280,8 +286,22 @@ impl eframe::App for App {
                         None => {
                             ui.add_space(40.0);
                             ui.vertical_centered(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new("Démarrage du service PodLink…").color(DIM));
+                                if self.started.elapsed() < Duration::from_secs(10) {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Démarrage du service PodLink…").color(DIM));
+                                } else {
+                                    ui.label(RichText::new("Le service PodLink ne répond pas").strong());
+                                    ui.label(
+                                        RichText::new(
+                                            "Lance « podlink daemon » dans un terminal pour afficher les erreurs.",
+                                        )
+                                        .color(DIM),
+                                    );
+                                    if ui.button("Réessayer").clicked() {
+                                        self.started = std::time::Instant::now();
+                                        self.send("retry_service", "");
+                                    }
+                                }
                             });
                         }
                         Some(st) => {
@@ -1082,7 +1102,7 @@ impl App {
             let steps: &[&str] = if st.caps.connect {
                 &[
                     "Mets les AirPods dans le boîtier et ouvre-le près de l'ordinateur.",
-                    "Maintiens le bouton du boîtier jusqu'à ce que le voyant clignote en blanc.",
+                    "Fais clignoter le voyant en blanc. Selon le boîtier, maintiens le bouton arrière ou touche deux fois la face avant.",
                     "Choisis-les ci-dessous.",
                 ]
             } else {

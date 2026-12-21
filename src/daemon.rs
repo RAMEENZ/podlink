@@ -34,12 +34,13 @@ struct Host {
     paused: Vec<String>,
     paused_with: usize,
     /// Volume lowered for speech: sink, volume to restore, when.
-    ducked: Option<(String, u32, Instant)>,
+    ducked: Option<(String, u32, Instant, String)>,
     notif_id: u32,
     low_warned: bool,
     last_aap_try: Option<Instant>,
     /// Discovery start, to stop it if the window forgets to.
     scan_since: Option<Instant>,
+    audio_retry: Option<Instant>,
     /// Update the "connected" notification once the battery is known.
     announce: bool,
     /// Full 4-byte values of the AirPods controls, to change only the first byte.
@@ -50,6 +51,8 @@ struct Shared {
     st: Mutex<Status>,
     sock: Mutex<Option<Arc<aap::Socket>>>,
     aap_running: AtomicBool,
+    session: Mutex<u64>,
+    audio: Mutex<()>,
     host: Mutex<Host>,
     desktop: Desktop,
     tray: Mutex<Option<TrayUpdate>>,
@@ -228,11 +231,14 @@ fn tray_model(s: &Status) -> TrayModel {
 
 // ------------------------------------------------------------------ AAP session
 
-fn aap_session(sh: Arc<Shared>, mac: String) {
+fn aap_session(sh: Arc<Shared>, mac: String, generation: u64) {
     // Let the audio profiles settle first: AirPods refuse AAP during setup.
     thread::sleep(Duration::from_millis(1500));
     let mut sock = None;
     for attempt in 0..3 {
+        if *sh.session.lock().unwrap() != generation {
+            break;
+        }
         match aap::Socket::connect(&mac) {
             Ok(s) => {
                 sock = Some(Arc::new(s));
@@ -254,7 +260,8 @@ fn aap_session(sh: Arc<Shared>, mac: String) {
         sh.aap_running.store(false, Ordering::SeqCst);
         return;
     };
-    let ok = sock.send(&aap::HANDSHAKE).is_ok()
+    let ok = *sh.session.lock().unwrap() == generation
+        && sock.send(&aap::HANDSHAKE).is_ok()
         && {
             thread::sleep(Duration::from_millis(200));
             sock.send(&aap::SET_FEATURES).is_ok()
@@ -263,12 +270,14 @@ fn aap_session(sh: Arc<Shared>, mac: String) {
             thread::sleep(Duration::from_millis(100));
             sock.send(&aap::REQ_NOTIFICATIONS).is_ok()
         };
-    if ok {
+    let session = sh.session.lock().unwrap();
+    if ok && *session == generation {
         *sh.sock.lock().unwrap() = Some(sock.clone());
         sh.update(|s| {
             s.aap = true;
             s.caps.aap = true;
         });
+        drop(session);
         eprintln!("podlink: canal AAP ouvert");
         let mut buf = [0u8; 2048];
         while let Ok(n) = sock.recv(&mut buf) {
@@ -279,13 +288,23 @@ fn aap_session(sh: Arc<Shared>, mac: String) {
                 eprintln!("podlink: <- {}", hex(&buf[..n]));
             }
             if let Some(ev) = aap::parse(&buf[..n]) {
+                let session = sh.session.lock().unwrap();
+                if *session != generation {
+                    break;
+                }
                 on_event(&sh, &mac, ev);
             }
         }
         eprintln!("podlink: canal AAP fermé");
+    } else {
+        drop(session);
     }
     *sh.sock.lock().unwrap() = None;
-    sh.host.lock().unwrap().raw_controls.clear();
+    {
+        let mut host = sh.host.lock().unwrap();
+        host.raw_controls.clear();
+        host.paused.clear();
+    }
     sh.update(|s| {
         s.aap = false;
         s.controls.clear();
@@ -377,7 +396,7 @@ fn warn_low_battery(sh: &Arc<Shared>, (pct, threshold, summary): (u8, u8, String
         host.low_warned = true;
         drop(host);
         sh.notify("Batterie faible", &summary, "battery-caution");
-    } else if pct > threshold + 10 {
+    } else if pct > threshold.saturating_add(10) {
         host.low_warned = false;
     }
 }
@@ -436,39 +455,58 @@ fn on_ear(sh: &Arc<Shared>, primary: u8, secondary: u8) {
     }
 }
 
+fn speech_volume(volume: u32) -> u32 {
+    (volume.saturating_mul(35) / 100).max(5).min(volume)
+}
+
 fn duck_volume(sh: &Arc<Shared>, mac: &str) {
     let mut host = sh.host.lock().unwrap();
     if let Some(d) = host.ducked.as_mut() {
         d.2 = Instant::now();
         return;
     }
-    if let Some((sink, vol)) = platform::sink_volume(mac) {
-        platform::set_sink_volume(&sink, (vol * 35 / 100).max(5));
-        host.ducked = Some((sink, vol, Instant::now()));
+    if let Some((sink, vol)) = platform::sink_volume(mac)
+        && speech_volume(vol) < vol
+    {
+        platform::set_sink_volume(&sink, speech_volume(vol));
+        host.ducked = Some((sink, vol, Instant::now(), mac.into()));
         drop(host);
         sh.update(|s| s.speaking = true);
     }
 }
 
 fn restore_volume(sh: &Arc<Shared>) {
-    let ducked = sh.host.lock().unwrap().ducked.take();
-    if let Some((sink, vol, _)) = ducked {
-        platform::set_sink_volume(&sink, vol);
+    let mut host = sh.host.lock().unwrap();
+    if let Some((sink, vol, _, mac)) = host.ducked.take() {
+        // Respect manual volume changes made during a conversation.
+        if platform::sink_volume(&mac).is_some_and(|(current, level)| current == sink && level == speech_volume(vol)) {
+            platform::set_sink_volume(&sink, vol);
+        }
+        drop(host);
         sh.update(|s| s.speaking = false);
     }
 }
 
 /// Close the AAP channel (its thread then clears the AirPods state) and allow
 /// a new one to open right away.
-fn close_aap(sh: &Arc<Shared>) {
+fn close_aap(sh: &Arc<Shared>, reset: impl FnOnce(&mut Status)) {
+    let mut session = sh.session.lock().unwrap();
+    *session += 1;
+    restore_volume(sh);
     if let Some(s) = sh.sock.lock().unwrap().take() {
         s.shutdown();
     }
-    sh.host.lock().unwrap().last_aap_try = None;
+    {
+        let mut host = sh.host.lock().unwrap();
+        host.last_aap_try = None;
+        host.paused.clear();
+        host.announce = false;
+    }
     sh.update(|s| {
         s.aap = false;
         s.controls.clear();
         s.ear = None;
+        reset(s);
     });
 }
 
@@ -500,13 +538,31 @@ fn background(
 }
 
 fn quit(sh: &Arc<Shared>, bt: &Bt) -> ! {
-    restore_volume(sh);
+    close_aap(sh, |_| {});
     let _ = bt.stop_discovery();
     if let Some(mut w) = sh.window.lock().unwrap().take() {
         let _ = w.kill();
     }
     crate::ipc::cleanup();
     std::process::exit(0);
+}
+
+fn select_audio(sh: &Arc<Shared>, mac: String, mode: AudioMode) {
+    let sh = sh.clone();
+    thread::spawn(move || {
+        let _guard = sh.audio.lock().unwrap();
+        let current = || {
+            let s = sh.st.lock().unwrap();
+            s.connected && s.config.mac.as_ref() == Some(&mac) && s.config.audio_mode == mode
+        };
+        if current() && !platform::apply_audio(&mac, mode) && current() {
+            sh.fail(
+                "Audio",
+                "Impossible d’activer le profil demandé. Vérifie la sortie et le micro dans les paramètres audio."
+                    .into(),
+            );
+        }
+    });
 }
 
 fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
@@ -531,7 +587,12 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
             Cmd::new(if connected { "disconnect" } else { "connect" }, c.arg),
         ),
         "bt_settings" => platform::open_bluetooth_settings(),
-        "window" => sh.toggle_window(),
+        "window" => {
+            sh.toggle_window();
+            if sh.window.lock().unwrap().is_none() {
+                handle(sh, bt, Cmd::new("scan", "off"));
+            }
+        }
         "noise" => {
             let value = MODES
                 .iter()
@@ -563,7 +624,7 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
                 s.config.save();
             });
             if connected {
-                thread::spawn(move || platform::apply_audio(&mac, mode));
+                select_audio(sh, mac, mode);
             }
         }
         "set" => {
@@ -630,8 +691,7 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
                 move |bt| {
                     let dev = bt.pair_and_connect(&target)?;
                     // The previous AirPods may still be connected: stop talking to them.
-                    close_aap(&sh2);
-                    sh2.update(|s| {
+                    close_aap(&sh2, |s| {
                         s.config.forgotten.retain(|m| !m.eq_ignore_ascii_case(&dev.mac));
                         s.config.mac = Some(dev.mac.clone());
                         s.config.name = Some(dev.name.clone());
@@ -651,9 +711,9 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
                 },
             );
         }
-        "forget" => {
+        "forget" if sh.st.lock().unwrap().busy.is_none() => {
             if !mac.is_empty() {
-                close_aap(sh);
+                close_aap(sh, |_| {});
                 if let Err(e) = bt.remove(&mac) {
                     sh.fail("Suppression impossible", e);
                 }
@@ -681,6 +741,19 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
 fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
     sh.reap_window();
     let cfg = sh.config();
+    if platform::CAPS.audio_mode && !sh.st.lock().unwrap().caps.audio_mode {
+        let retry = {
+            let mut host = sh.host.lock().unwrap();
+            let due = host.audio_retry.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+            if due {
+                host.audio_retry = Some(Instant::now());
+            }
+            due
+        };
+        if retry && platform::audio_available() {
+            sh.update(|s| s.caps.audio_mode = true);
+        }
+    }
     let scan_expired = sh
         .host
         .lock()
@@ -712,6 +785,11 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
         }
     };
     let now = dev.as_ref().is_some_and(|d| d.connected);
+    // Pairing may have completed while BlueZ was enumerating devices.
+    let session = sh.session.lock().unwrap();
+    if sh.config().mac.as_ref() != Some(&mac) {
+        return;
+    }
     let mut was = false;
     let mut low = None;
     sh.update(|s| {
@@ -726,7 +804,7 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
                 s.config.name = Some(d.name.clone());
             }
             // Until AAP gives the real figures.
-            if !s.aap {
+            if now && !s.aap {
                 s.battery = fallback_battery(d.battery, platform::ble_battery().filter(|_| now));
                 low = s
                     .battery
@@ -738,9 +816,7 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
             s.battery = Default::default();
         }
     });
-    if let Some(low) = low {
-        warn_low_battery(sh, low);
-    }
+    drop(session);
     let name = sh.st.lock().unwrap().display_name();
     if now && !was {
         let caps = sh.st.lock().unwrap().caps;
@@ -748,21 +824,17 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
             sh.notify("AirPods connectés", &name, "audio-headphones");
         }
         if caps.audio_mode {
-            let (m, mode) = (mac.clone(), cfg.audio_mode);
-            thread::spawn(move || platform::apply_audio(&m, mode));
+            select_audio(sh, mac.clone(), cfg.audio_mode);
         }
         let mut host = sh.host.lock().unwrap();
         host.low_warned = false;
         host.announce = !*first && caps.aap;
     } else if was && !now {
         sh.notify("AirPods déconnectés", &name, "audio-headphones");
-        if let Some(s) = sh.sock.lock().unwrap().take() {
-            s.shutdown();
-        }
-        let mut host = sh.host.lock().unwrap();
-        host.paused.clear();
-        host.last_aap_try = None;
-        host.announce = false;
+        close_aap(sh, |_| {});
+    }
+    if let Some(low) = low {
+        warn_low_battery(sh, low);
     }
     // Open (or reopen) the AAP channel while connected.
     if now && platform::CAPS.aap && !sh.aap_running.load(Ordering::SeqCst) {
@@ -771,7 +843,14 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
             host.last_aap_try = Some(Instant::now());
             sh.aap_running.store(true, Ordering::SeqCst);
             let (sh2, m) = (sh.clone(), mac.clone());
-            thread::spawn(move || aap_session(sh2, m));
+            drop(host);
+            let generation = *sh.session.lock().unwrap();
+            let st = sh.st.lock().unwrap();
+            if st.connected && st.config.mac.as_ref() == Some(&m) {
+                thread::spawn(move || aap_session(sh2, m, generation));
+            } else {
+                sh.aap_running.store(false, Ordering::SeqCst);
+            }
         }
     }
     // Never leave the volume lowered if the "done speaking" packet got lost.
@@ -817,10 +896,16 @@ fn single_instance() -> Option<std::fs::File> {
 fn adoptable(devices: Vec<platform::Device>, forgotten: &[String]) -> Option<platform::Device> {
     devices
         .into_iter()
-        .find(|d| d.paired && d.apple && !forgotten.iter().any(|m| m.eq_ignore_ascii_case(&d.mac)))
+        .filter(|d| {
+            d.paired
+                && d.apple
+                && (d.audio || platform::looks_apple(&d.name))
+                && !forgotten.iter().any(|m| m.eq_ignore_ascii_case(&d.mac))
+        })
+        .min_by_key(|d| (!d.connected, d.mac.clone()))
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(silent: bool) -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     let quit_tx = tx.clone();
     // Before any other thread exists (Linux signal mask).
@@ -853,6 +938,8 @@ pub fn run() -> Result<(), String> {
         st: Mutex::new(status.clone()),
         sock: Mutex::new(None),
         aap_running: AtomicBool::new(false),
+        session: Mutex::new(0),
+        audio: Mutex::new(()),
         host: Mutex::new(Host::default()),
         desktop: Desktop::new()?,
         tray: Mutex::new(None),
@@ -881,7 +968,7 @@ pub fn run() -> Result<(), String> {
     });
     *sh.tray.lock().unwrap() = platform::spawn_tray(tray_model(&status), on_action);
 
-    if first_run {
+    if first_run && !silent {
         // Nothing to manage yet: open the window on the pairing screen.
         sh.toggle_window();
     }
@@ -922,6 +1009,25 @@ mod tests {
     }
 
     #[test]
+    fn speech_never_raises_volume() {
+        for v in 0..=150 {
+            assert!(super::speech_volume(v) <= v);
+        }
+        assert_eq!(super::speech_volume(60), 21);
+    }
+
+    #[test]
+    fn ignore_non_audio_apple_devices() {
+        let phone = crate::platform::Device {
+            paired: true,
+            apple: true,
+            name: "iPhone".into(),
+            ..Default::default()
+        };
+        assert!(super::adoptable(vec![phone], &[]).is_none());
+    }
+
+    #[test]
     fn forgotten_airpods_are_not_adopted_again() {
         let dev = |mac: &str| crate::platform::Device {
             mac: mac.into(),
@@ -931,6 +1037,9 @@ mod tests {
             ..Default::default()
         };
         let devices = vec![dev("AA:AA:AA:AA:AA:AA"), dev("BB:BB:BB:BB:BB:BB")];
+        let mut active = devices.clone();
+        active[1].connected = true;
+        assert!(super::adoptable(active, &[]).unwrap().connected);
         let forgotten = vec!["aa:aa:aa:aa:aa:aa".to_string()];
         assert_eq!(
             super::adoptable(devices.clone(), &forgotten).map(|d| d.mac),
