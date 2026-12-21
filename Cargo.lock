@@ -2426,12 +2426,16 @@ name = "podlink"
 version = "0.3.0"
 dependencies = [
  "eframe",
+ "epaint_default_fonts",
  "interprocess",
  "ksni",
  "libc",
  "serde",
  "serde_json",
+ "skrifa",
+ "smithay-client-toolkit",
  "tray-icon",
+ "vello_cpu",
  "windows",
  "zbus",
 ]

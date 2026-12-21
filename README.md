@@ -4,6 +4,8 @@
 
 <p align="center"><img src="docs/fenetre.png" width="360" alt="La fenêtre de PodLink"></p>
 
+Les captures présentent la version de développement. Les nouveautés du bandeau Wayland et du diagnostic Linux sont disponibles en compilant la branche `main`.
+
 ## Installer en une minute
 
 1. Télécharge le fichier de ton système :
@@ -75,10 +77,20 @@ Ce que PodLink apporte en plus :
 
 La fenêtre suffit : menu « PodLink » ou clic sur l'icône. Clic gauche sur l'icône pour ouvrir ou fermer la fenêtre, clic droit pour le menu. Sous Linux, le clic milieu connecte ou déconnecte. Le lanceur propose aussi cette action dans son menu contextuel sur les bureaux compatibles. À l’ouverture de session, PodLink reste discret même si aucune paire n’est configurée. Ouvre la fenêtre pour démarrer la recherche. Active d’abord le Bluetooth dans les paramètres système.
 
-Depuis un terminal :
+### Bandeau de connexion sous Linux
+
+<p align="center"><img src="docs/bandeau.png" width="364" alt="Bandeau de connexion avec la batterie de chaque écouteur et celle du boîtier en charge"></p>
+
+Sur KDE Plasma et les autres bureaux Wayland qui proposent le protocole `wlr-layer-shell`, un bandeau apparaît en haut de l’écran pendant cinq secondes. Il laisse passer les clics et le clavier. Les niveaux de batterie apparaissent dès que les AirPods les communiquent. Le boîtier figure dans le bandeau uniquement si son niveau est connu.
+
+Pour conserver les notifications du bureau, désactive **Sur cet ordinateur → Bandeau à la connexion**. Sous X11 et sur les bureaux sans ce protocole, PodLink utilise automatiquement la notification système. Quand le bureau signale « Ne pas déranger », le bandeau automatique reste masqué. Une paire déjà connectée au démarrage du service conserve sa sortie audio et ne déclenche aucun bandeau.
+
+### Commandes du terminal
 
     podlink diagnostic              # Linux, sans démarrer le service ni modifier le son
     podlink status                  # état, batterie, mode
+    podlink popup                   # aperçu Wayland avec les niveaux actuels
+    podlink popup --demo            # aperçu Wayland avec une paire fictive
     podlink connect | disconnect | toggle
     podlink mode off|anc|transparency|adaptive    # pour des raccourcis clavier (Linux)
     podlink ui --demo               # la fenêtre avec des AirPods fictifs
@@ -105,9 +117,9 @@ Hors de portée en dehors d'un appareil Apple : rythme cardiaque, traduction en 
 
 La [revue Linux](docs/revue-linux.md) décrit les contrôles réalisés et les essais matériels à reproduire.
 
-    cargo build --release
+    cargo build --release --locked
 
-Rust 1.89 ou plus récent. Sous Linux, aucune bibliothèque de développement n'est nécessaire.
+Rust 1.95 ou plus récent. Sous Linux, aucune bibliothèque de développement n'est nécessaire.
 
 - `src/aap.rs` : le protocole des AirPods (paquets, batterie, oreilles, réglages) et leurs annonces Bluetooth, d'après la rétro-ingénierie du projet [LibrePods](https://github.com/librepods-org/librepods).
 - `src/daemon.rs` : le service en arrière-plan, commun aux deux systèmes.

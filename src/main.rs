@@ -21,6 +21,7 @@ const USAGE: &str = "PodLink : AirPods sous Linux et Windows
                           icône sur le bureau et démarrage automatique)
   podlink daemon          service en arrière-plan (icône dans la barre des tâches)
   podlink ui              ouvre la fenêtre de réglages (--demo : sans AirPods)
+  podlink popup           affiche le bandeau de connexion Wayland (--demo : aperçu)
   podlink diagnostic      vérifie BlueZ et la sortie audio (Linux)
   podlink status          état, batterie, mode
   podlink connect | disconnect | toggle
@@ -142,6 +143,8 @@ fn main() {
     let result = match cmd {
         #[cfg(target_os = "linux")]
         "diagnostic" => platform::diagnose(),
+        #[cfg(target_os = "linux")]
+        "popup" => platform::preview_banner(arg == "--demo"),
         "daemon" => daemon::run(arg == "--silent"),
         "open" => open(),
         "ui" => ui::run(arg == "--demo"),

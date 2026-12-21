@@ -31,7 +31,7 @@ const LINE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
 type Shared = Arc<Mutex<Option<Status>>>;
 
 /// Sample state for `podlink ui --demo`: screenshots and trying the window without AirPods.
-fn demo_status() -> Status {
+pub(crate) fn demo_status() -> Status {
     let mut st = Status {
         name: Some("AirPods Pro".into()),
         model: Some("AirPods Pro 3".into()),
@@ -39,6 +39,7 @@ fn demo_status() -> Status {
         aap: true,
         ear: Some((0, 0)),
         autostart: true,
+        banner_available: cfg!(target_os = "linux"),
         ..Default::default()
     };
     st.caps = crate::state::Caps {
@@ -174,6 +175,7 @@ fn demo_backend(shared: Shared, rx: Receiver<(String, String)>) {
             "set" => {
                 let on = arg.ends_with("=true");
                 match arg.split('=').next() {
+                    Some("connection_banner") => st.config.connection_banner = on,
                     Some("auto_pause") => st.config.auto_pause = on,
                     Some("auto_resume") => st.config.auto_resume = on,
                     Some("duck_on_speech") => st.config.duck_on_speech = on,
@@ -374,7 +376,7 @@ fn glass(ui: &egui::Ui, rect: Rect) {
         bottom,
     );
     // Soft accent glow behind the header.
-    let glow = Rect::from_center_size(pos2(r.center().x, r.top() + 40.0), vec2(r.width() * 0.9, 120.0));
+    let glow = Rect::from_center_size(pos2(r.center().x, r.top() + 40.0), vec2(r.width() * 0.60, 120.0));
     for i in 0..6 {
         let k = i as f32;
         p.rect_filled(
@@ -441,6 +443,7 @@ fn setting(ui: &mut egui::Ui, label: &str, hint: &str, value: bool) -> Option<bo
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
+            ui.set_max_width(ui.available_width() - 54.);
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.label(RichText::new(label).size(14.0));
             if !hint.is_empty() {
@@ -454,7 +457,7 @@ fn setting(ui: &mut egui::Ui, label: &str, hint: &str, value: bool) -> Option<bo
     changed.then_some(v)
 }
 
-fn battery_color(l: Level) -> Color32 {
+pub(crate) fn battery_color(l: Level) -> Color32 {
     if l.charging {
         GREEN
     } else if l.percent <= 20 {
@@ -519,77 +522,66 @@ impl Art {
     }
 }
 
-/// iOS-style battery: an outlined cell filled to the level, with its tip.
-fn battery_icon(ui: &mut egui::Ui, level: Level) {
-    let (rect, _) = ui.allocate_exact_size(vec2(27.0, 13.0), Sense::hover());
-    let p = ui.painter();
-    let body = Rect::from_min_max(rect.min, pos2(rect.right() - 3.0, rect.bottom()));
-    p.rect_stroke(
-        body,
-        3.5,
-        Stroke::new(1.0, Color32::from_white_alpha(110)),
-        egui::StrokeKind::Inside,
-    );
-    p.rect_filled(
-        Rect::from_min_max(
-            pos2(body.right() + 1.0, body.center().y - 2.5),
-            pos2(rect.right(), body.center().y + 2.5),
-        ),
-        1.5,
-        Color32::from_white_alpha(110),
-    );
-    let inner = body.shrink(2.0);
-    let fill = Rect::from_min_size(
-        inner.min,
-        vec2(inner.width() * level.percent as f32 / 100.0, inner.height()),
-    );
-    p.rect_filled(fill, 2.0, battery_color(level));
-    if level.charging {
-        bolt(p, body.center(), 11.0, Color32::WHITE);
-    }
-}
-
-/// One part of the AirPods: its picture, then the battery and its name.
-fn battery_item(ui: &mut egui::Ui, images: &[&egui::TextureHandle], img_h: f32, label: &str, level: Option<Level>) {
+/// Keep the percentage readable even when the ring is empty or still moving.
+fn battery_item(ui: &mut egui::Ui, images: &[&egui::TextureHandle], label: &str, level: Option<Level>) {
     ui.vertical_centered(|ui| {
-        // Same picture height in every column so the batteries line up.
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 104.0), Sense::hover());
-        let tint = if level.is_some() {
-            Color32::WHITE
+        let (area, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 90.), Sense::hover());
+        let center = area.center();
+        let radius = (area.width() / 2. - 4.).clamp(28., 40.);
+        let id = egui::Id::unique(("battery", label));
+        let present = ui
+            .ctx()
+            .animate_bool_with_time(id.with("available"), level.is_some(), 0.24);
+        let fraction =
+            ui.ctx()
+                .animate_value_with_time(id, level.map_or(0., |l| l.percent.min(100) as f32 / 100.), 0.36);
+        let p = ui.painter();
+        p.circle_stroke(center, radius, Stroke::new(4., Color32::from_white_alpha(30)));
+        if let Some(l) = level
+            && fraction > 0.
+        {
+            let from = -PI / 2.;
+            let color = battery_color(l);
+            let points = arc(center, radius, from, from + fraction * TAU);
+            p.circle_filled(points[0], 2., color);
+            p.circle_filled(points[points.len() - 1], 2., color);
+            p.add(Shape::line(points, Stroke::new(4., color)));
+        }
+        let tint = Color32::from_white_alpha((94. + 161. * present) as u8);
+        let h = radius
+            * if images.len() > 1 {
+                1.02
+            } else if images[0].resolution()[0] > images[0].resolution()[1] {
+                1.25
+            } else {
+                1.65
+            };
+        for (i, image) in images.iter().enumerate() {
+            let x = (i as f32 - (images.len() - 1) as f32 / 2.) * h * 0.61;
+            let width = h * image.resolution()[0] as f32 / image.resolution()[1] as f32;
+            let r = Rect::from_center_size(center + vec2(x, 1. + (1. - present) * 3.), vec2(width, h));
+            p.image(image.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), tint);
+        }
+        let text = if let Some(l) = level {
+            if l.charging {
+                let badge = center + vec2(0.707, 0.707) * radius;
+                p.circle_filled(badge, 10., GREEN);
+                bolt(p, badge, 13., Color32::from_rgb(8, 38, 19));
+                resp.on_hover_text("En charge");
+            }
+            format!("{} %", l.percent)
         } else {
-            Color32::from_white_alpha(110)
+            resp.on_hover_text("Niveau non communiqué par les AirPods");
+            "—".into()
         };
-        let widths: Vec<f32> = images
-            .iter()
-            .map(|t| img_h * t.resolution()[0] as f32 / t.resolution()[1] as f32)
-            .collect();
-        let overlap = 0.12 * img_h;
-        let total: f32 = widths.iter().sum::<f32>() - overlap * (images.len() as f32 - 1.0);
-        let mut x = area.center().x - total / 2.0;
-        for (t, w) in images.iter().zip(&widths) {
-            let r = Rect::from_min_size(pos2(x, area.bottom() - img_h), vec2(*w, img_h));
-            ui.painter()
-                .image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
-            x += w - overlap;
-        }
-        ui.add_space(2.0);
-        match level {
-            Some(l) => {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let text = RichText::new(format!("{} %", l.percent)).size(14.0).strong();
-                    let galley_w = 27.0 + 5.0 + 9.0 * format!("{} %", l.percent).len() as f32;
-                    ui.add_space(((ui.available_width() - galley_w) / 2.0).max(0.0));
-                    battery_icon(ui, l);
-                    ui.label(text);
-                });
-            }
-            None => {
-                ui.label(RichText::new("—").size(14.0).color(FAINT));
-            }
-        }
-        ui.add_space(-6.0);
-        ui.label(RichText::new(label).size(11.5).color(DIM));
+        ui.label(
+            RichText::new(text)
+                .size(17.)
+                .strong()
+                .color(if level.is_some() { TEXT } else { DIM }),
+        );
+        ui.add_space(-6.);
+        ui.label(RichText::new(label).size(12.).color(DIM));
     });
 }
 
@@ -676,6 +668,7 @@ impl App {
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_max_width(ui.available_width() - 34.);
                     let configured = st.filter(|s| s.config.mac.is_some() && !self.pairing);
                     let title = configured.map(|s| s.display_name()).unwrap_or_else(|| "PodLink".into());
                     ui.add(egui::Label::new(RichText::new(title).size(18.0).strong()).truncate());
@@ -736,16 +729,28 @@ impl App {
             let b = &st.battery;
             let art = &self.art;
             if b.single.is_some() && b.left.is_none() && b.right.is_none() {
-                // One figure for both earbuds (the system's own reading).
-                battery_item(ui, &[&art.left, &art.right], 96.0, "Écouteurs", b.single);
+                ui.columns(if b.case.is_some() { 2 } else { 1 }, |c| {
+                    battery_item(&mut c[0], &[&art.left, &art.right], "Écouteurs", b.single);
+                    if let Some(case) = c.get_mut(1) {
+                        battery_item(case, &[&art.case], "Boîtier", b.case);
+                    }
+                });
             } else {
                 ui.columns(3, |c| {
-                    battery_item(&mut c[0], &[&art.left], 96.0, "Gauche", b.left);
-                    battery_item(&mut c[1], &[&art.right], 96.0, "Droite", b.right);
-                    battery_item(&mut c[2], &[&art.case], 72.0, "Boîtier", b.case);
+                    battery_item(&mut c[0], &[&art.left], "Gauche", b.left);
+                    battery_item(&mut c[1], &[&art.right], "Droite", b.right);
+                    battery_item(&mut c[2], &[&art.case], "Boîtier", b.case);
                 });
             }
-            if let Some(n) = st.pods_in_ear() {
+            if st.speaking {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Conversation en cours · volume réduit")
+                            .size(12.)
+                            .color(GREEN),
+                    );
+                });
+            } else if let Some(n) = st.pods_in_ear() {
                 ui.add_space(2.0);
                 ui.vertical_centered(|ui| {
                     let text = match n {
@@ -866,7 +871,7 @@ impl App {
             let seg = rect.width() / 4.0;
             let p = ui.painter();
             p.rect_filled(rect, 12.0, Color32::from_black_alpha(60));
-            if let Some(m) = current {
+            if let Some(m @ 1..=4) = current {
                 let x = ui
                     .ctx()
                     .animate_value_with_time(ui.scope_id().with("seg"), (m - 1) as f32 * seg, 0.18);
@@ -943,7 +948,7 @@ impl App {
             (
                 ctl::CONVERSATION_AWARENESS,
                 "Détection de conversation",
-                "Baisse le son et active la transparence quand tu parles",
+                "Baisse le son et laisse passer les voix",
             ),
             (
                 ctl::PERSONALIZED_VOLUME,
@@ -1073,11 +1078,26 @@ impl App {
                     });
                 });
             }
+            if st.banner_available {
+                sep(ui);
+                if let Some(v) = setting(
+                    ui,
+                    "Bandeau à la connexion",
+                    if c.connection_banner {
+                        "Batteries pendant cinq secondes"
+                    } else {
+                        "Notification système uniquement"
+                    },
+                    c.connection_banner,
+                ) {
+                    self.send("set", format!("connection_banner={v}"));
+                }
+            }
             sep(ui);
             if let Some(v) = setting(
                 ui,
                 "Lancer à l'ouverture de session",
-                "Service discret, icône seulement quand connectés",
+                "Garder PodLink en arrière-plan",
                 st.autostart,
             ) {
                 self.send("autostart", if v { "on" } else { "off" });

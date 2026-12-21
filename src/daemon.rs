@@ -28,6 +28,33 @@ impl Cmd {
     }
 }
 
+/// With some reconnects AirPods send battery and ear data but skip the
+/// initial burst of settings. Allow one fresh channel per Bluetooth connection.
+#[derive(Default)]
+enum SettingsProbe {
+    #[default]
+    Idle,
+    Waiting(Instant),
+    Done,
+}
+
+impl SettingsProbe {
+    fn opened(&mut self, now: Instant) {
+        if matches!(self, Self::Idle) {
+            *self = Self::Waiting(now);
+        }
+    }
+
+    fn should_reopen(&mut self, now: Instant) -> bool {
+        if matches!(self, Self::Waiting(t) if now.duration_since(*t) >= Duration::from_secs(3)) {
+            *self = Self::Done;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 struct Host {
     /// Players we paused because a pod left the ear, and how many pods were in then.
@@ -38,11 +65,10 @@ struct Host {
     notif_id: u32,
     low_warned: bool,
     last_aap_try: Option<Instant>,
+    settings_probe: SettingsProbe,
     /// Discovery start, to stop it if the window forgets to.
     scan_since: Option<Instant>,
     audio_retry: Option<Instant>,
-    /// Update the "connected" notification once the battery is known.
-    announce: bool,
     /// Full 4-byte values of the AirPods controls, to change only the first byte.
     raw_controls: HashMap<u8, [u8; 4]>,
 }
@@ -273,6 +299,7 @@ fn aap_session(sh: Arc<Shared>, mac: String, generation: u64) {
     let session = sh.session.lock().unwrap();
     if ok && *session == generation {
         *sh.sock.lock().unwrap() = Some(sock.clone());
+        sh.host.lock().unwrap().settings_probe.opened(Instant::now());
         sh.update(|s| {
             s.aap = true;
             s.caps.aap = true;
@@ -316,13 +343,13 @@ fn aap_session(sh: Arc<Shared>, mac: String, generation: u64) {
     });
     restore_volume(&sh);
     sh.aap_running.store(false, Ordering::SeqCst);
+    let _ = sh.tx.send(Cmd::new("poll", ""));
 }
 
 fn on_event(sh: &Arc<Shared>, mac: &str, ev: Event) {
     match ev {
         Event::Battery(entries) => {
             let mut low = None;
-            let mut announce = None;
             sh.update(|s| {
                 if entries
                     .iter()
@@ -346,19 +373,17 @@ fn on_event(sh: &Arc<Shared>, mac: &str, ev: Event) {
                     .battery
                     .lowest_pod()
                     .map(|p| (p, s.config.low_battery, s.battery.summary()));
-                announce = Some((s.display_name(), s.battery.summary()));
             });
-            // Read the flag first: notify() locks `host` again.
-            let first_battery = std::mem::take(&mut sh.host.lock().unwrap().announce);
-            if first_battery && let Some((name, summary)) = announce {
-                sh.notify("AirPods connectés", &format!("{name}\n{summary}"), "audio-headphones");
-            }
             if let Some(low) = low {
                 warn_low_battery(sh, low);
             }
         }
         Event::Control { id, data } => {
-            sh.host.lock().unwrap().raw_controls.insert(id, data);
+            {
+                let mut host = sh.host.lock().unwrap();
+                host.settings_probe = SettingsProbe::Done;
+                host.raw_controls.insert(id, data);
+            }
             sh.update(|s| {
                 s.controls.insert(id, data[0]);
             });
@@ -499,8 +524,8 @@ fn close_aap(sh: &Arc<Shared>, reset: impl FnOnce(&mut Status)) {
     {
         let mut host = sh.host.lock().unwrap();
         host.last_aap_try = None;
+        host.settings_probe = SettingsProbe::Idle;
         host.paused.clear();
-        host.announce = false;
     }
     sh.update(|s| {
         s.aap = false;
@@ -545,6 +570,46 @@ fn quit(sh: &Arc<Shared>, bt: &Bt) -> ! {
     }
     crate::ipc::cleanup();
     std::process::exit(0);
+}
+
+/// Keep animation and notification-server calls off the Bluetooth loop. The
+/// generation distinguishes two successive connections even to the same pair.
+#[cfg(target_os = "linux")]
+fn announce_connection(sh: &Arc<Shared>, generation: u64, banner: bool) {
+    let sh = sh.clone();
+    thread::spawn(move || {
+        if sh.desktop.inhibited() {
+            return;
+        }
+        let current = || {
+            let session = sh.session.lock().unwrap();
+            let st = sh.st.lock().unwrap();
+            (*session == generation && st.connected).then(|| (st.display_name(), st.battery.clone()))
+        };
+        if banner && sh.st.lock().unwrap().banner_available {
+            match platform::connection_banner(current) {
+                Ok(()) => return,
+                Err(e) if debug() => eprintln!("podlink: bandeau indisponible : {e}"),
+                Err(_) => {}
+            }
+        }
+        // X11, compositors without layer-shell or preference for desktop notifications.
+        // Wait briefly for AAP so one notification carries both the name and levels.
+        for attempt in 0..=15 {
+            let Some((name, battery)) = current() else { return };
+            let levels = battery.summary();
+            if !levels.is_empty() || attempt == 15 {
+                let body = if levels.is_empty() {
+                    name
+                } else {
+                    format!("{name}\n{levels}")
+                };
+                sh.notify("AirPods connectés", &body, "audio-headphones");
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
 }
 
 fn select_audio(sh: &Arc<Shared>, mac: String, mode: AudioMode) {
@@ -633,6 +698,7 @@ fn handle(sh: &Arc<Shared>, bt: &Bt, c: Cmd) {
             let on = v == "true" || v == "1";
             sh.update(|s| {
                 match k {
+                    "connection_banner" => s.config.connection_banner = on,
                     "auto_pause" => s.config.auto_pause = on,
                     "auto_resume" => s.config.auto_resume = on,
                     "duck_on_speech" => s.config.duck_on_speech = on,
@@ -816,19 +882,37 @@ fn poll(sh: &Arc<Shared>, bt: &Bt, first: &mut bool) {
             s.battery = Default::default();
         }
     });
+    // Avoid interrupting an automatic pause or a conversation. Closing this
+    // socket only restarts AAP. Bluetooth, audio routing and the banner stay put.
+    if now && sh.st.lock().unwrap().aap {
+        let mut host = sh.host.lock().unwrap();
+        if host.paused.is_empty() && host.ducked.is_none() && host.settings_probe.should_reopen(Instant::now()) {
+            host.last_aap_try = None;
+            drop(host);
+            if let Some(sock) = sh.sock.lock().unwrap().take() {
+                eprintln!("podlink: réglages manquants, réouverture du canal AAP");
+                sock.shutdown();
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let generation = *session;
     drop(session);
     let name = sh.st.lock().unwrap().display_name();
     if now && !was {
         let caps = sh.st.lock().unwrap().caps;
         if !*first {
+            #[cfg(target_os = "linux")]
+            announce_connection(sh, generation, cfg.connection_banner);
+            #[cfg(windows)]
             sh.notify("AirPods connectés", &name, "audio-headphones");
         }
-        if caps.audio_mode {
+        // A login or update must leave an ongoing call and the current output alone.
+        if caps.audio_mode && (!*first || cfg!(windows)) {
             select_audio(sh, mac.clone(), cfg.audio_mode);
         }
         let mut host = sh.host.lock().unwrap();
         host.low_warned = false;
-        host.announce = !*first && caps.aap;
     } else if was && !now {
         sh.notify("AirPods déconnectés", &name, "audio-headphones");
         close_aap(sh, |_| {});
@@ -921,6 +1005,10 @@ pub fn run(silent: bool) -> Result<(), String> {
         autostart: platform::autostart_enabled(),
         ..Default::default()
     };
+    #[cfg(target_os = "linux")]
+    {
+        status.banner_available = platform::banner_available();
+    }
     // Without pactl there is no output to choose and no volume to lower.
     status.caps.audio_mode = platform::CAPS.audio_mode && platform::audio_available();
 
@@ -935,7 +1023,7 @@ pub fn run(silent: bool) -> Result<(), String> {
     let first_run = status.config.mac.is_none();
 
     let sh = Arc::new(Shared {
-        st: Mutex::new(status.clone()),
+        st: Mutex::new(status),
         sock: Mutex::new(None),
         aap_running: AtomicBool::new(false),
         session: Mutex::new(0),
@@ -947,6 +1035,19 @@ pub fn run(silent: bool) -> Result<(), String> {
         tx: tx.clone(),
     });
 
+    #[cfg(target_os = "linux")]
+    {
+        let signal_tx = tx.clone();
+        if let Err(e) = bt.watch_connections(move || {
+            let _ = signal_tx.send(Cmd::new("poll", ""));
+        }) {
+            eprintln!("podlink: suivi BlueZ par interrogation périodique : {e}");
+        }
+    }
+
+    // Serve a truthful status from the first request, including after an update.
+    let mut first = true;
+    poll(&sh, &bt, &mut first);
     let served = sh.clone();
     crate::ipc::serve(move |req| {
         if req.cmd == "status" {
@@ -966,14 +1067,14 @@ pub fn run(silent: bool) -> Result<(), String> {
         };
         let _ = action_tx.lock().unwrap().send(cmd);
     });
-    *sh.tray.lock().unwrap() = platform::spawn_tray(tray_model(&status), on_action);
+    let initial = tray_model(&sh.st.lock().unwrap());
+    *sh.tray.lock().unwrap() = platform::spawn_tray(initial, on_action);
 
     if first_run && !silent {
         // Nothing to manage yet: open the window on the pairing screen.
         sh.toggle_window();
     }
 
-    let mut first = true;
     loop {
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(c) => {
@@ -997,6 +1098,21 @@ mod tests {
     use super::{EarAction::*, ear_action, tray_model};
     use crate::platform::{Action, Entry, TrayModel};
     use crate::state::Status;
+
+    #[test]
+    fn missing_settings_get_only_one_fresh_channel() {
+        use super::{Duration, Instant, SettingsProbe};
+        let now = Instant::now();
+        let later = now + Duration::from_secs(4);
+        let mut probe = SettingsProbe::default();
+        probe.opened(now);
+        assert!(!probe.should_reopen(now));
+        assert!(probe.should_reopen(later));
+        probe.opened(later);
+        assert!(!probe.should_reopen(later + Duration::from_secs(30)));
+        let mut received = SettingsProbe::Done;
+        assert!(!received.should_reopen(later));
+    }
 
     #[test]
     fn ear_detection_like_an_iphone() {

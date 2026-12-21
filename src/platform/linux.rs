@@ -2,6 +2,9 @@
 //! (MPRIS), notifications and the tray (StatusNotifierItem) on the session bus.
 //! Only freedesktop standards, so it runs on any distribution and desktop.
 
+mod banner;
+pub(crate) use banner::available as banner_available;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -69,6 +72,30 @@ impl Bt {
             conn: Connection::system().map_err(explain)?,
             discovery: Default::default(),
         })
+    }
+
+    /// React immediately to BlueZ transitions. The regular snapshot remains
+    /// authoritative and also covers an unavailable or restarted system bus.
+    pub fn watch_connections(&self, wake: impl Fn() + Send + 'static) -> zbus::Result<()> {
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(BLUEZ)?
+            .interface("org.freedesktop.DBus.Properties")?
+            .member("PropertiesChanged")?
+            .add_arg(DEVICE)?
+            .build();
+        let events = zbus::blocking::MessageIterator::for_match_rule(rule, &self.conn, Some(32))?;
+        std::thread::spawn(move || {
+            for event in events {
+                let Ok(msg) = event else { break };
+                if let Ok((_, changed, invalidated)) = msg.body().deserialize::<(String, Props, Vec<String>)>()
+                    && (changed.contains_key("Connected") || invalidated.iter().any(|k| k == "Connected"))
+                {
+                    wake();
+                }
+            }
+        });
+        Ok(())
     }
 
     fn objects(&self) -> Res<HashMap<OwnedObjectPath, HashMap<String, Props>>> {
@@ -476,7 +503,22 @@ impl Desktop {
         );
     }
 
-    /// Desktop notification; `replaces` lets a new one take the place of the previous one.
+    /// Plasma advertises its Do Not Disturb state through the notification server.
+    pub fn inhibited(&self) -> bool {
+        self.conn
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.Notifications", "Inhibited"),
+            )
+            .ok()
+            .and_then(|m| m.body().deserialize::<OwnedValue>().ok())
+            .and_then(|v| bool::try_from(v).ok())
+            .unwrap_or(false)
+    }
+
     pub fn notify(&self, replaces: u32, summary: &str, body: &str, icon: &str) -> u32 {
         let hints = HashMap::from([("desktop-entry", Value::from("podlink"))]);
         let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -643,7 +685,8 @@ fn desktop_shortcut() -> Option<PathBuf> {
 /// Copy the binary to ~/.local/bin, add the menu entry, desktop icon and autostart.
 pub fn install() -> Res<PathBuf> {
     let bin = installed_bin();
-    let enable = !bin.exists() || autostart_enabled();
+    let first_install = !bin.exists();
+    let enable = first_install || autostart_enabled();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(bin.parent().unwrap()).map_err(|e| e.to_string())?;
     if exe != bin {
@@ -659,7 +702,7 @@ pub fn install() -> Res<PathBuf> {
     std::fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
     let entry = desktop_entry(&bin, "ui");
     std::fs::write(apps.join("podlink.desktop"), &entry).map_err(|e| e.to_string())?;
-    if let Some(link) = desktop_shortcut() {
+    if let Some(link) = desktop_shortcut().filter(|link| first_install || link.exists()) {
         use std::os::unix::fs::PermissionsExt;
         // Desktops only launch shortcuts that are executable (and, on GNOME, trusted).
         if std::fs::write(&link, &entry).is_ok() {
@@ -907,6 +950,21 @@ pub fn reset_signals() {
 /// Nothing to do: a terminal-started process already has its console.
 pub fn attach_console() {}
 
+pub fn connection_banner(read: impl Fn() -> Option<(String, crate::state::Battery)>) -> Res<()> {
+    banner::show(read).map_err(|e| e.to_string())
+}
+
+pub fn preview_banner(demo: bool) -> Res<()> {
+    let st = if demo {
+        crate::ui::demo_status()
+    } else {
+        crate::ipc::status()
+            .filter(|s| s.connected)
+            .ok_or("Connecte tes AirPods ou lance « podlink popup --demo ».")?
+    };
+    connection_banner(|| Some((st.display_name(), st.battery.clone())))
+}
+
 /// Inspect the current session without starting the daemon or changing routing.
 pub fn diagnose() -> Res<()> {
     let devices = Bt::new()?.devices()?;
@@ -918,8 +976,21 @@ pub fn diagnose() -> Res<()> {
             Pactl::Missing => "indisponible",
         }
     );
+    if let Ok(desktop) = Desktop::new()
+        && desktop.inhibited()
+    {
+        println!("Ne pas déranger actif · bandeau automatique suspendu");
+    }
     if let Some(st) = crate::ipc::status() {
-        println!("Service actif · canal AAP {}", if st.aap { "ouvert" } else { "fermé" });
+        println!(
+            "Service actif · canal AAP {} · {}",
+            if st.aap { "ouvert" } else { "fermé" },
+            if st.banner_available && st.config.connection_banner {
+                "bandeau Wayland"
+            } else {
+                "notifications système"
+            }
+        );
         crate::print_status(&st);
     } else {
         println!("Service PodLink arrêté ou inaccessible.");

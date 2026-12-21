@@ -27,6 +27,8 @@ pub struct Config {
     pub audio_mode: AudioMode,
     /// Pause media when a pod leaves the ear.
     pub auto_pause: bool,
+    /// Show a non-interactive battery card on compatible Wayland desktops.
+    pub connection_banner: bool,
     /// Resume it when the pod is back.
     pub auto_resume: bool,
     /// Lower the volume while you speak (conversational awareness).
@@ -43,6 +45,7 @@ impl Default for Config {
             name: None,
             audio_mode: AudioMode::Music,
             auto_pause: true,
+            connection_banner: true,
             auto_resume: true,
             duck_on_speech: true,
             low_battery: 20,
@@ -121,28 +124,43 @@ pub struct Battery {
 }
 
 impl Battery {
-    pub fn summary(&self) -> String {
-        let fmt = |label: &str, l: &Option<Level>| {
-            l.map(|l| format!("{label} {}%{}", l.percent, if l.charging { " ⚡" } else { "" }))
-        };
+    /// The system's combined estimate is only useful until a pod reports its own level.
+    pub fn readings(&self) -> Vec<(crate::aap::Component, Level)> {
+        use crate::aap::Component::*;
+        let combined = self.single.filter(|_| self.left.is_none() && self.right.is_none());
         [
-            fmt("G", &self.left),
-            fmt("D", &self.right),
-            fmt("Boîtier", &self.case),
-            fmt("Batterie", &self.single),
+            (Left, self.left),
+            (Right, self.right),
+            (Single, combined),
+            (Case, self.case),
         ]
         .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .filter_map(|(part, level)| level.map(|l| (part, l)))
+        .collect()
+    }
+
+    pub fn summary(&self) -> String {
+        use crate::aap::Component::*;
+        self.readings()
+            .into_iter()
+            .map(|(part, l)| {
+                let label = match part {
+                    Left => "G",
+                    Right => "D",
+                    Single => "Batterie",
+                    Case => "Boîtier",
+                };
+                format!("{label} {}%{}", l.percent, if l.charging { " ⚡" } else { "" })
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 
     pub fn lowest_pod(&self) -> Option<u8> {
-        [self.left, self.right, self.single]
+        self.readings()
             .into_iter()
-            .flatten()
-            .filter(|l| !l.charging)
-            .map(|l| l.percent)
+            .filter(|(part, l)| *part != crate::aap::Component::Case && !l.charging)
+            .map(|(_, l)| l.percent)
             .min()
     }
 }
@@ -184,6 +202,7 @@ pub struct Status {
     pub ear: Option<(u8, u8)>,
     pub speaking: bool,
     pub autostart: bool,
+    pub banner_available: bool,
     pub scanning: bool,
     pub found: Vec<Device>,
 }
@@ -259,6 +278,23 @@ mod tests {
     use super::Config;
 
     #[test]
+    fn individual_batteries_replace_the_system_estimate() {
+        let level = |percent, charging| Some(super::Level { percent, charging });
+        let mut b = super::Battery {
+            single: level(5, false),
+            ..Default::default()
+        };
+        assert_eq!(b.summary(), "Batterie 5%");
+        b.left = level(80, false);
+        b.right = level(15, true);
+        b.case = level(4, false);
+        assert_eq!(b.summary(), "G 80% · D 15% ⚡ · Boîtier 4%");
+        assert_eq!(b.lowest_pod(), Some(80));
+        b.left = None;
+        assert_eq!(b.lowest_pod(), None);
+    }
+
+    #[test]
     fn damaged_config_is_backed_up() {
         let dir = std::env::temp_dir().join(format!("podlink-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -273,6 +309,7 @@ mod tests {
         let c = Config::load_from(&path);
         assert_eq!(c.mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         assert_eq!(c.low_battery, 20);
+        assert!(c.connection_banner);
         c.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path).mac, c.mac);
         assert!(!path.with_extension("json.tmp").exists());
