@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "podlink"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "eframe",
  "epaint_default_fonts",

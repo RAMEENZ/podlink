@@ -4,8 +4,6 @@
 
 <p align="center"><img src="docs/fenetre.png" width="360" alt="La fenêtre de PodLink"></p>
 
-Les captures présentent la version de développement. Les nouveautés du bandeau Wayland et du diagnostic Linux sont disponibles en compilant la branche `main`.
-
 ## Installer en une minute
 
 1. Télécharge le fichier de ton système :
